@@ -12,11 +12,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AppMode { TX, RX }
+
+enum class RxStatus {
+    IDLE,
+    SYNCING,
+    RECEIVING,
+    DECODED,
+    CRC_ERROR
+}
 
 data class WaveformPoint(
     val luma: Float,
@@ -30,6 +39,7 @@ data class ReceivedMessage(
     val byteLength: Int,
     val crcHex: String,
     val contrast: Float,
+    val detectedBitDurationMs: Float,
     val timeLabel: String
 )
 
@@ -51,8 +61,11 @@ data class RxUiState(
     val contrast: Float = 0f,
     val digitalState: Boolean = false,
     val decoderState: OpticalSignalDecoder.State = OpticalSignalDecoder.State.SEARCHING_SYNC,
+    val rxStatus: RxStatus = RxStatus.IDLE,
     val frameProgress: Float = 0f,
     val estimatedBitDurationMs: Float = OpticalSignalDecoder.DEFAULT_BIT_DURATION_MS.toFloat(),
+    val detectedBitDurationMs: Float? = null,
+    val detectedBps: Float? = null,
     val waveform: List<WaveformPoint> = emptyList(),
     val receivedMessages: List<ReceivedMessage> = emptyList(),
     val crcErrorCount: Int = 0,
@@ -65,13 +78,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val MAX_WAVEFORM_POINTS = 120
         private const val UI_THROTTLE_NS = 33_000_000L // ~30 Hz UI waveform refresh
+        private const val STICKY_STATUS_HOLD_NS = 2_500_000_000L // Hold Decoded / CRC Error badge for 2.5s
+        private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
     }
-
-    private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val _activeMode = MutableStateFlow(AppMode.TX)
     val activeMode: StateFlow<AppMode> = _activeMode.asStateFlow()
 
+    // TX bit duration only (RX automatically detects BPS from incoming preamble/SFD)
     private val _bitDurationMs = MutableStateFlow(OpticalSignalDecoder.DEFAULT_BIT_DURATION_MS)
     val bitDurationMs: StateFlow<Int> = _bitDurationMs.asStateFlow()
 
@@ -88,10 +102,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val txState: StateFlow<FlashlightTransmitter.TxState> = transmitter.state
 
     private val decoderLock = Any()
-    private val decoder = OpticalSignalDecoder(bitDurationMs = OpticalSignalDecoder.DEFAULT_BIT_DURATION_MS)
+    private val decoder = OpticalSignalDecoder()
     private val waveformBuffer = ArrayDeque<WaveformPoint>(MAX_WAVEFORM_POINTS + 4)
     private var lastUiUpdateNs: Long = 0L
-    private var nextMsgId: Long = 1L
+    private var stickyStatus: RxStatus? = null
+    private var stickyStatusUntilNs: Long = 0L
+    private val nextMsgId = AtomicLong(1L)
 
     private val cameraController = NightVisionCameraController(
         context = application.applicationContext,
@@ -139,16 +155,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OpticalSignalDecoder.MAX_BIT_DURATION_MS
         )
         _bitDurationMs.value = clamped
-        synchronized(decoderLock) {
-            decoder.setBitDurationMs(clamped)
-        }
-        _rxState.update {
-            it.copy(
-                estimatedBitDurationMs = clamped.toFloat(),
-                decoderState = OpticalSignalDecoder.State.SEARCHING_SYNC,
-                frameProgress = 0f
-            )
-        }
     }
 
     fun startTransmission() {
@@ -159,11 +165,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         transmitter.transmit(message = text, bitDurationMs = bitMs) { success ->
             if (success) {
                 val entry = SentMessage(
-                    id = nextMsgId++,
+                    id = nextMsgId.getAndIncrement(),
                     text = text,
                     bitDurationMs = bitMs,
                     byteLength = byteLen,
-                    timeLabel = timeFormatter.format(Date())
+                    timeLabel = currentTimeLabel()
                 )
                 _sentHistory.update { listOf(entry) + it.take(19) }
             }
@@ -179,8 +185,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         synchronized(decoderLock) {
             decoder.reset()
             waveformBuffer.clear()
+            lastUiUpdateNs = 0L
+            stickyStatus = null
+            stickyStatusUntilNs = 0L
         }
-        _rxState.update { it.copy(errorMessage = null, waveform = emptyList()) }
+        _rxState.update {
+            it.copy(
+                errorMessage = null,
+                waveform = emptyList(),
+                decoderState = OpticalSignalDecoder.State.SEARCHING_SYNC,
+                rxStatus = RxStatus.IDLE,
+                frameProgress = 0f,
+                detectedBitDurationMs = null,
+                detectedBps = null
+            )
+        }
         cameraController.roiFraction = _rxState.value.roiFraction
         cameraController.start(surfaceTexture)
     }
@@ -203,11 +222,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         synchronized(decoderLock) {
             decoder.reset()
             waveformBuffer.clear()
+            lastUiUpdateNs = 0L
+            stickyStatus = null
+            stickyStatusUntilNs = 0L
         }
         _rxState.update {
             it.copy(
                 decoderState = OpticalSignalDecoder.State.SEARCHING_SYNC,
+                rxStatus = RxStatus.IDLE,
                 frameProgress = 0f,
+                detectedBitDurationMs = null,
+                detectedBps = null,
                 waveform = emptyList(),
                 crcErrorCount = 0,
                 manchesterErrorCount = 0
@@ -226,9 +251,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val result: OpticalSignalDecoder.ProcessResult
         val waveformSnapshot: List<WaveformPoint>?
+        val computedStatus: RxStatus
 
         synchronized(decoderLock) {
             result = decoder.processSample(timestampNs, measurement.meanLuma)
+
+            for (event in result.events) {
+                when (event) {
+                    is OpticalSignalDecoder.Event.PacketReceived -> {
+                        stickyStatus = RxStatus.DECODED
+                        stickyStatusUntilNs = timestampNs + STICKY_STATUS_HOLD_NS
+                    }
+                    is OpticalSignalDecoder.Event.CrcError -> {
+                        stickyStatus = RxStatus.CRC_ERROR
+                        stickyStatusUntilNs = timestampNs + STICKY_STATUS_HOLD_NS
+                    }
+                    is OpticalSignalDecoder.Event.SyncLocked -> {
+                        stickyStatus = null
+                        stickyStatusUntilNs = 0L
+                    }
+                    is OpticalSignalDecoder.Event.ManchesterViolation,
+                    is OpticalSignalDecoder.Event.FrameTimeout -> Unit
+                }
+            }
+
+            if (stickyStatus != null && timestampNs > stickyStatusUntilNs) {
+                stickyStatus = null
+                stickyStatusUntilNs = 0L
+            }
+
+            computedStatus = when {
+                result.state != OpticalSignalDecoder.State.SEARCHING_SYNC -> RxStatus.RECEIVING
+                stickyStatus != null -> stickyStatus!!
+                result.signalActive -> RxStatus.SYNCING
+                else -> RxStatus.IDLE
+            }
 
             if (waveformBuffer.size >= MAX_WAVEFORM_POINTS) {
                 waveformBuffer.removeFirst()
@@ -242,7 +299,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             val hasImportantEvent = result.events.isNotEmpty()
-            val shouldPublishUi = hasImportantEvent || (timestampNs - lastUiUpdateNs >= UI_THROTTLE_NS)
+            val elapsedSinceLastUi = timestampNs - lastUiUpdateNs
+            val shouldPublishUi = hasImportantEvent ||
+                lastUiUpdateNs == 0L ||
+                elapsedSinceLastUi >= UI_THROTTLE_NS ||
+                elapsedSinceLastUi < 0L
             waveformSnapshot = if (shouldPublishUi) {
                 lastUiUpdateNs = timestampNs
                 waveformBuffer.toList()
@@ -261,12 +322,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is OpticalSignalDecoder.Event.PacketReceived -> {
                         newMessages.add(
                             ReceivedMessage(
-                                id = nextMsgId++,
+                                id = nextMsgId.getAndIncrement(),
                                 text = event.message,
                                 byteLength = event.payloadBytes.size,
                                 crcHex = "%02X".format(event.crc8.toInt() and 0xFF),
                                 contrast = event.contrast,
-                                timeLabel = timeFormatter.format(Date())
+                                detectedBitDurationMs = event.detectedBitDurationMs,
+                                timeLabel = currentTimeLabel()
                             )
                         )
                     }
@@ -291,8 +353,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     contrast = result.sample.contrast,
                     digitalState = result.sample.digitalState,
                     decoderState = result.state,
+                    rxStatus = computedStatus,
                     frameProgress = result.frameProgress,
                     estimatedBitDurationMs = result.estimatedBitDurationMs,
+                    detectedBitDurationMs = result.detectedBitDurationMs,
+                    detectedBps = result.detectedBps,
                     waveform = waveformSnapshot,
                     receivedMessages = updatedMessages,
                     crcErrorCount = current.crcErrorCount + crcErrorsDelta,
@@ -301,6 +366,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    private fun currentTimeLabel(): String = LocalTime.now().format(TIME_FORMATTER)
 
     override fun onCleared() {
         super.onCleared()

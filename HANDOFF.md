@@ -2,15 +2,19 @@
 
 ## Current Working State
 - **Build:** Clean Gradle project (`Gradle 8.11.1`, `AGP 8.7.3`, `Kotlin 2.0.21`) compiling with zero Kotlin warnings via `./gradlew assembleDebug` (Min API 26, Compile/Target API 35).
-- **Unit Tests:** 20 / 20 passing (`./gradlew testDebugUnitTest`):
+- **Unit Tests:** 25 / 25 passing (`./gradlew test`):
   - `Crc8Test` (4): SMBUS `0x07` check vector (`"123456789" -> 0xF4`), empty input, exhaustive single-bit flip detection, slice computation.
   - `ManchesterCodecTest` (3): G.E. Thomas bit mapping, 256-byte round-trip + DC balance check, violation/odd-length rejection.
   - `PacketFramerTest` (4): Exact wire layout, empty/Unicode/emoji/255-byte max round-trips, >255-byte rejection, corrupted header/payload/CRC rejection.
-  - `OpticalSignalDecoderTest` (8): End-to-end simulated optical channel at 60 FPS and 30 FPS fallback, 50–250 ms bit durations, ambient light drift + sensor noise, ±10% clock drift PLL tracking, CRC error emission, and back-to-back multi-packet reception.
+  - `OpticalSignalDecoderTest` (13): End-to-end simulated optical channel at 60 FPS and 30 FPS fallback, 50–250 ms bit durations, ambient light drift + sensor noise, ±10% clock drift PLL tracking, CRC error emission, back-to-back multi-packet reception, auto-baud multi-speed lock (50–250 ms without manual RX config), mixed-speed back-to-back switching, 140-byte payload (`LENGTH` MSB=1), asymmetric torch turn-off lag, and live status transitions (`Idle -> Syncing -> Receiving -> Decoded`).
   - `RoiLumaExtractorTest` (1): Padded `rowStride` center-ROI isolation against bright outer borders.
 - **Hardware Modules:**
   - `FlashlightTransmitter`: High-priority thread using `System.nanoTime()` absolute deadlines (coarse sleep + final sub-ms spin) and skipping redundant `setTorchMode` IPC calls on `11`/`00` runs.
   - `NightVisionCameraController`: Camera2 `YUV_420_888` (`~640x480`), 60 FPS preferred / 30 FPS fallback, `CONTROL_AE_MODE_OFF`, minimum `SENSOR_SENSITIVITY` and `SENSOR_EXPOSURE_TIME`, `LENS_FOCUS_DISTANCE = 0.0f`, graceful fallback on devices lacking `MANUAL_SENSOR`.
+- **RX Auto-Baud & Live Status (`OpticalSignalDecoder`, `MainViewModel`, `RxScreen`):**
+  - Scale-invariant 18-pulse Preamble (`0xAA`) + SFD (`0x7E`) auto-baud detector locks onto any TX `bitDurationMs` across `50–250 ms` (`4–20 bps`) automatically, including payloads `>= 128 B` (`LENGTH` MSB=1) and asymmetric torch turn-off lag, with ±30% PLL tracking around the locked rate.
+  - Manual RX bit-rate slider removed; RX UI displays the detected BPS (`AUTO-BAUD RX` readout + top-bar badge) and per-message detected BPS.
+  - Compact live RX status badge (`IDLE / SYNCING / RECEIVING / DECODED / CRC ERROR`) with 2.5 s sticky hold on `DECODED` and `CRC ERROR`, plus thread-safe `DateTimeFormatter` / `AtomicLong` message IDs and Decoded Messages moved directly below the viewfinder so decoded text is immediately visible without scrolling.
 - **UI:** Night-vision red/black Compose screens (`TxScreen`, `RxScreen`, `FlamorsApp`) with 1:1 center-cropped reticle alignment and live luma/threshold oscilloscope.
 
 ## Hardware Calibration Notes (Field Testing)
@@ -30,5 +34,4 @@ Real-device optical performance varies by camera sensor, LED driver latency, and
 1. **SOS / Morse Beacon Mode:** Add a dedicated continuous SOS (`... --- ...`) or custom Morse transmitter mode with adjustable WPM and optional repeat interval for emergency signaling without requiring a smartphone receiver.
 2. **Forward Error Correction (FEC):** Add Hamming(7,4) or Reed-Solomon parity bytes (optional toggle in `PacketFramer`) to recover single/burst bit errors caused by hand shake or atmospheric scintillation at extreme range.
 3. **Auto-Tracking ROI / Bright-Spot Lock:** Automatically track the brightest blinking pixel cluster within the frame (optical flow / centroid tracking) to compensate for hand tremor over long distances.
-4. **Auto-Baud Preamble Detection:** Estimate the transmitter's bit duration directly from the `0xAA` preamble pulse widths so TX and RX don't need manually matched bit-duration sliders.
-5. **Continuous Repeat / Multi-Packet Chunking:** Support automatic packet retransmission (e.g., 3x repeat with deduplication) and splitting messages longer than 255 UTF-8 bytes into sequenced frames.
+4. **Continuous Repeat / Multi-Packet Chunking:** Support automatic packet retransmission (e.g., 3x repeat with deduplication) and splitting messages longer than 255 UTF-8 bytes into sequenced frames.

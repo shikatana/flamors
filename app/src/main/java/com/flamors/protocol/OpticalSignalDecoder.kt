@@ -1,9 +1,12 @@
 package com.flamors.protocol
 
 /**
- * Real-time streaming optical signal decoder:
- *   ROI Luma samples -> AdaptiveThreshold -> Edge-based PLL Clock Recovery ->
- *   Manchester Half-Bit Synchronizer (Preamble tail + SFD) -> Frame Assembler -> CRC-8 Verification.
+ * Real-time streaming optical signal decoder with automatic bit-rate detection (auto-baud):
+ *   ROI Luma samples -> AdaptiveThreshold -> Preamble/SFD Auto-Baud Pulse Matcher ->
+ *   Edge-based PLL Clock Recovery -> Manchester Decoder -> Frame Assembler -> CRC-8 Verification.
+ *
+ * Automatically locks onto any transmitter bit duration in [MIN_BIT_DURATION_MS, MAX_BIT_DURATION_MS]
+ * (50 ms - 250 ms, i.e. 4 bps - 20 bps) from the incoming Preamble (0xAA) + SFD (0x7E) pulse ratios.
  */
 class OpticalSignalDecoder(
     bitDurationMs: Int = DEFAULT_BIT_DURATION_MS,
@@ -21,6 +24,38 @@ class OpticalSignalDecoder(
         private const val GLITCH_THRESHOLD_FACTOR = 0.35
         private const val SHORT_LONG_BOUNDARY_FACTOR = 1.45
         private const val LONG_IDLE_BOUNDARY_FACTOR = 2.65
+
+        // Auto-baud search bounds covering 50..250 ms/bit (25..125 ms half-bit) plus +/-22% tolerance
+        private const val AUTO_BAUD_MIN_BIT_MS = 39.0
+        private const val AUTO_BAUD_MAX_BIT_MS = 305.0
+        private const val SEARCH_MIN_PULSE_NS = 8_000_000L       // 8 ms glitch floor during sync search
+        private const val SEARCH_MAX_PULSE_NS = 400_000_000L     // 400 ms idle reset during sync search
+        private const val SIGNAL_ACTIVE_TIMEOUT_NS = 650_000_000L
+
+        // Pulse-ratio sync matcher for trailing Preamble (1010) + SFD (01111110):
+        // 18 alternating pulses starting with LOW (L L, H H, L L, H, L, H H, 10x 1T, L L, H[H]).
+        private const val SYNC_PULSE_COUNT = 18
+        private const val RAW_PULSE_CAPACITY = 24
+        private val SYNC_LONG_INDICES = booleanArrayOf(
+            true,  // 0: L L (2T)
+            true,  // 1: H H (2T)
+            true,  // 2: L L (2T)
+            false, // 3: H   (1T)
+            false, // 4: L   (1T)
+            true,  // 5: H H (2T)
+            false, // 6: L   (1T)
+            false, // 7: H   (1T)
+            false, // 8: L   (1T)
+            false, // 9: H   (1T)
+            false, // 10: L  (1T)
+            false, // 11: H  (1T)
+            false, // 12: L  (1T)
+            false, // 13: H  (1T)
+            false, // 14: L  (1T)
+            false, // 15: H  (1T)
+            true   // 16: L L (2T)
+            // 17: H (1T if LENGTH MSB == 0, or 2T if LENGTH MSB == 1)
+        )
     }
 
     enum class State {
@@ -31,13 +66,18 @@ class OpticalSignalDecoder(
     }
 
     sealed class Event {
-        data class SyncLocked(val timestampNs: Long) : Event()
+        data class SyncLocked(
+            val timestampNs: Long,
+            val detectedBitDurationMs: Float = DEFAULT_BIT_DURATION_MS.toFloat()
+        ) : Event()
+
         data class PacketReceived(
             val message: String,
             val payloadBytes: ByteArray,
             val crc8: Byte,
             val contrast: Float,
-            val timestampNs: Long
+            val timestampNs: Long,
+            val detectedBitDurationMs: Float = DEFAULT_BIT_DURATION_MS.toFloat()
         ) : Event() {
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
@@ -46,7 +86,8 @@ class OpticalSignalDecoder(
                     payloadBytes.contentEquals(other.payloadBytes) &&
                     crc8 == other.crc8 &&
                     contrast == other.contrast &&
-                    timestampNs == other.timestampNs
+                    timestampNs == other.timestampNs &&
+                    detectedBitDurationMs == other.detectedBitDurationMs
             }
 
             override fun hashCode(): Int {
@@ -55,6 +96,7 @@ class OpticalSignalDecoder(
                 result = 31 * result + crc8.hashCode()
                 result = 31 * result + contrast.hashCode()
                 result = 31 * result + timestampNs.hashCode()
+                result = 31 * result + detectedBitDurationMs.hashCode()
                 return result
             }
         }
@@ -74,12 +116,18 @@ class OpticalSignalDecoder(
         val sample: AdaptiveThreshold.Sample,
         val state: State,
         val estimatedBitDurationMs: Float,
+        val detectedBitDurationMs: Float?,
+        val detectedBps: Float?,
+        val signalActive: Boolean,
         val frameProgress: Float,
         val events: List<Event>
     )
 
-    private var nominalHalfBitNs: Double = (bitDurationMs.coerceIn(MIN_BIT_DURATION_MS, MAX_BIT_DURATION_MS) * 500_000.0)
+    private var nominalHalfBitNs: Double =
+        bitDurationMs.coerceIn(MIN_BIT_DURATION_MS, MAX_BIT_DURATION_MS) * 500_000.0
+    private var lockedHalfBitNs: Double = nominalHalfBitNs
     private var estimatedHalfBitNs: Double = nominalHalfBitNs
+    private var detectedBitDurationMs: Float? = null
 
     var state: State = State.SEARCHING_SYNC
         private set
@@ -88,10 +136,10 @@ class OpticalSignalDecoder(
     private var lastEdgeState: Boolean = false
     private var lastContrast: Float = 0f
 
-    // Sliding window of recent half-bits for sync detection
-    private val syncLen = PacketFramer.SYNC_HALF_BITS.size
-    private val syncRing = BooleanArray(syncLen)
-    private var syncCount = 0
+    // Raw pulse history for scale-invariant auto-baud Preamble+SFD matching
+    private val rawPulseStates = BooleanArray(RAW_PULSE_CAPACITY)
+    private val rawPulseDurationsNs = LongArray(RAW_PULSE_CAPACITY)
+    private var rawPulseCount = 0
 
     // Active frame reception buffers
     private var pendingFirstHalf: Boolean? = null
@@ -107,16 +155,20 @@ class OpticalSignalDecoder(
         reset()
     }
 
-    fun getBitDurationMs(): Int = (nominalHalfBitNs / 500_000.0).toInt()
+    fun getBitDurationMs(): Int = (estimatedHalfBitNs / 500_000.0).toInt()
+
+    fun getDetectedBitDurationMs(): Float? = detectedBitDurationMs
 
     fun reset() {
         adaptiveThreshold.reset()
+        lockedHalfBitNs = nominalHalfBitNs
         estimatedHalfBitNs = nominalHalfBitNs
+        detectedBitDurationMs = null
         state = State.SEARCHING_SYNC
         lastEdgeNs = 0L
         lastEdgeState = false
         lastContrast = 0f
-        syncCount = 0
+        rawPulseCount = 0
         resetFrameState()
     }
 
@@ -144,10 +196,17 @@ class OpticalSignalDecoder(
             handleNonEdgeTimeoutCheck(sample.timestampNs, events)
         }
 
+        val isSignalActive = lastEdgeNs != 0L && (timestampNs - lastEdgeNs) in 0L..SIGNAL_ACTIVE_TIMEOUT_NS
+        val detectedMs = detectedBitDurationMs
+        val detectedBps = detectedMs?.let { if (it > 0f) 1000f / it else null }
+
         return ProcessResult(
             sample = sample,
             state = state,
             estimatedBitDurationMs = (estimatedHalfBitNs / 500_000.0).toFloat(),
+            detectedBitDurationMs = detectedMs,
+            detectedBps = detectedBps,
+            signalActive = isSignalActive,
             frameProgress = computeFrameProgress(),
             events = events
         )
@@ -160,8 +219,37 @@ class OpticalSignalDecoder(
             return
         }
 
-        val dt = (edgeTimestampNs - lastEdgeNs).toDouble()
+        val dtLong = edgeTimestampNs - lastEdgeNs
+        val dt = dtLong.toDouble()
         val pulseState = lastEdgeState
+
+        if (state == State.SEARCHING_SYNC) {
+            if (dtLong < SEARCH_MIN_PULSE_NS) {
+                lastEdgeState = newState
+                return
+            }
+            if (dtLong > SEARCH_MAX_PULSE_NS) {
+                rawPulseCount = 0
+                lastEdgeNs = edgeTimestampNs
+                lastEdgeState = newState
+                return
+            }
+
+            appendRawPulse(pulseState, dtLong)
+            updatePreamblePreviewEstimate()
+            tryMatchSyncFromRawPulses(edgeTimestampNs, events)
+
+            lastEdgeNs = edgeTimestampNs
+            lastEdgeState = newState
+            return
+        }
+
+        // Active frame reception: also keep raw pulse history for instant resync on abort
+        if (dtLong in SEARCH_MIN_PULSE_NS..SEARCH_MAX_PULSE_NS) {
+            appendRawPulse(pulseState, dtLong)
+        } else if (dtLong > SEARCH_MAX_PULSE_NS) {
+            rawPulseCount = 0
+        }
 
         if (dt < GLITCH_THRESHOLD_FACTOR * estimatedHalfBitNs) {
             // Too brief to be a real chip; update state without corrupting PLL
@@ -185,27 +273,132 @@ class OpticalSignalDecoder(
 
             else -> {
                 // Idle gap detected: flush final 1-2 trailing half-bits if packet is almost done
+                val remaining = remainingHalfBitsInFrame()
+                if (remaining in 1..2) {
+                    repeat(remaining) {
+                        pushHalfBit(pulseState, edgeTimestampNs, events)
+                    }
+                }
                 if (state != State.SEARCHING_SYNC) {
-                    val remaining = remainingHalfBitsInFrame()
-                    if (remaining in 1..2) {
-                        repeat(remaining) {
-                            pushHalfBit(pulseState, edgeTimestampNs, events)
-                        }
-                    }
-                    if (state != State.SEARCHING_SYNC) {
-                        events.add(Event.FrameTimeout(edgeTimestampNs))
-                        abortToSync()
-                    }
-                } else {
-                    // Fresh signal after long silence: clear stale sync window and recenter PLL
-                    syncCount = 0
-                    estimatedHalfBitNs = nominalHalfBitNs
+                    events.add(Event.FrameTimeout(edgeTimestampNs))
+                    abortToSync()
                 }
             }
         }
 
         lastEdgeNs = edgeTimestampNs
         lastEdgeState = newState
+    }
+
+    private fun appendRawPulse(pulseState: Boolean, durationNs: Long) {
+        if (rawPulseCount < RAW_PULSE_CAPACITY) {
+            rawPulseStates[rawPulseCount] = pulseState
+            rawPulseDurationsNs[rawPulseCount] = durationNs
+            rawPulseCount++
+        } else {
+            System.arraycopy(rawPulseStates, 1, rawPulseStates, 0, RAW_PULSE_CAPACITY - 1)
+            System.arraycopy(rawPulseDurationsNs, 1, rawPulseDurationsNs, 0, RAW_PULSE_CAPACITY - 1)
+            rawPulseStates[RAW_PULSE_CAPACITY - 1] = pulseState
+            rawPulseDurationsNs[RAW_PULSE_CAPACITY - 1] = durationNs
+        }
+    }
+
+    /**
+     * Provides an early bit-duration preview while the 0xAA preamble's consecutive 2T pulses
+     * are arriving, before SFD finishes locking.
+     */
+    private fun updatePreamblePreviewEstimate() {
+        if (rawPulseCount < 4) return
+        val start = rawPulseCount - 4
+        var sum = 0.0
+        for (i in start until rawPulseCount) {
+            if (i > start && rawPulseStates[i] == rawPulseStates[i - 1]) return
+            sum += rawPulseDurationsNs[i].toDouble()
+        }
+        val avgPulseNs = sum / 4.0
+        val avgPulseMs = avgPulseNs / 1_000_000.0
+        if (avgPulseMs !in AUTO_BAUD_MIN_BIT_MS..AUTO_BAUD_MAX_BIT_MS) return
+
+        // Verify all 4 pulses are consistent (within +/-25% of their mean)
+        for (i in start until rawPulseCount) {
+            val ratio = rawPulseDurationsNs[i].toDouble() / avgPulseNs
+            if (ratio < 0.75 || ratio > 1.25) return
+        }
+        // During 0xAA preamble, each pulse is 2T (1 full bit) -> half-bit is avgPulseNs / 2
+        estimatedHalfBitNs = avgPulseNs / 2.0
+    }
+
+    /**
+     * Matches the 18-pulse scale-invariant signature of trailing Preamble (`1010`) + SFD (`01111110`)
+     * directly from raw edge-to-edge pulse durations, automatically detecting `bitDurationMs` across
+     * the full 50 ms - 250 ms range.
+     */
+    private fun tryMatchSyncFromRawPulses(edgeTimestampNs: Long, events: MutableList<Event>): Boolean {
+        if (rawPulseCount < SYNC_PULSE_COUNT) return false
+        val base = rawPulseCount - SYNC_PULSE_COUNT
+
+        // Verify alternating polarities: index 0 = LOW (false), ..., index 17 = HIGH (true)
+        for (i in 0 until SYNC_PULSE_COUNT) {
+            val expectedState = (i % 2 == 1)
+            if (rawPulseStates[base + i] != expectedState) return false
+        }
+
+        // If a preceding pulse exists (the first half of chip 0), it must be HIGH
+        if (base > 0 && !rawPulseStates[base - 1]) return false
+
+        // Pulses 0..16 always span exactly 22 half-bits regardless of LENGTH MSB
+        var sumFirst17 = 0.0
+        for (i in 0 until 17) {
+            sumFirst17 += rawPulseDurationsNs[base + i].toDouble()
+        }
+        val candidateT = sumFirst17 / 22.0
+        val candidateBitMs = (candidateT * 2.0) / 1_000_000.0
+        if (candidateBitMs !in AUTO_BAUD_MIN_BIT_MS..AUTO_BAUD_MAX_BIT_MS) return false
+
+        // Validate every pulse ratio in indices 0..16 against expected 1T / 2T pattern
+        for (i in 0 until 17) {
+            val ratio = rawPulseDurationsNs[base + i].toDouble() / candidateT
+            if (SYNC_LONG_INDICES[i]) {
+                if (ratio < 1.38 || ratio > 2.75) return false
+            } else {
+                if (ratio < 0.40 || ratio > 1.50) return false
+            }
+        }
+
+        // Index 17 is HIGH: 1T if LENGTH MSB == 0 (0..127 bytes), or 2T if LENGTH MSB == 1 (128..255 bytes)
+        val lastPulseNs = rawPulseDurationsNs[base + 17].toDouble()
+        val lastRatio = lastPulseNs / candidateT
+        val trailingHighChipForLength: Boolean
+        val refinedHalfBitNs: Double
+
+        when {
+            lastRatio in 0.40..1.48 -> {
+                trailingHighChipForLength = false
+                refinedHalfBitNs = (sumFirst17 + lastPulseNs) / 23.0
+            }
+            lastRatio in 1.48..2.75 -> {
+                trailingHighChipForLength = true
+                refinedHalfBitNs = (sumFirst17 + lastPulseNs) / 24.0
+            }
+            else -> return false
+        }
+
+        val finalBitMs = (refinedHalfBitNs * 2.0 / 1_000_000.0).toFloat()
+        if (finalBitMs < AUTO_BAUD_MIN_BIT_MS || finalBitMs > AUTO_BAUD_MAX_BIT_MS) return false
+
+        // Lock auto-baud bit timing and enter frame reception
+        lockedHalfBitNs = refinedHalfBitNs
+        estimatedHalfBitNs = refinedHalfBitNs
+        detectedBitDurationMs = finalBitMs
+        rawPulseCount = 0
+        resetFrameState()
+        state = State.RECEIVING_LENGTH
+        events.add(Event.SyncLocked(timestampNs = edgeTimestampNs, detectedBitDurationMs = finalBitMs))
+
+        if (trailingHighChipForLength) {
+            pushHalfBit(true, edgeTimestampNs, events)
+        }
+        return true
     }
 
     private fun handleNonEdgeTimeoutCheck(nowNs: Long, events: MutableList<Event>) {
@@ -229,24 +422,14 @@ class OpticalSignalDecoder(
 
     private fun updatePll(measuredHalfBitNs: Double) {
         val clamped = measuredHalfBitNs.coerceIn(
-            nominalHalfBitNs * PLL_MIN_FACTOR,
-            nominalHalfBitNs * PLL_MAX_FACTOR
+            lockedHalfBitNs * PLL_MIN_FACTOR,
+            lockedHalfBitNs * PLL_MAX_FACTOR
         )
         estimatedHalfBitNs = (1.0 - PLL_ALPHA) * estimatedHalfBitNs + PLL_ALPHA * clamped
     }
 
     private fun pushHalfBit(halfBit: Boolean, timestampNs: Long, events: MutableList<Event>) {
-        // Always feed the sliding sync window so we can immediately resync if needed
-        appendToSyncRing(halfBit)
-
-        if (state == State.SEARCHING_SYNC) {
-            if (isSyncMatched()) {
-                resetFrameState()
-                state = State.RECEIVING_LENGTH
-                events.add(Event.SyncLocked(timestampNs))
-            }
-            return
-        }
+        if (state == State.SEARCHING_SYNC) return
 
         val first = pendingFirstHalf
         if (first == null) {
@@ -259,12 +442,8 @@ class OpticalSignalDecoder(
         if (decodedBit == null) {
             events.add(Event.ManchesterViolation(timestampNs))
             abortToSync()
-            // Re-check sync in case a new preamble+SFD just finished
-            if (isSyncMatched()) {
-                resetFrameState()
-                state = State.RECEIVING_LENGTH
-                events.add(Event.SyncLocked(timestampNs))
-            }
+            // Re-check raw pulse window in case a new preamble+SFD just finished
+            tryMatchSyncFromRawPulses(timestampNs, events)
             return
         }
 
@@ -308,27 +487,29 @@ class OpticalSignalDecoder(
 
                 if (computedCrc == completedByte) {
                     val message = String(payloadBuffer, Charsets.UTF_8)
+                    val bitMs = detectedBitDurationMs ?: (estimatedHalfBitNs / 500_000.0).toFloat()
                     events.add(
                         Event.PacketReceived(
                             message = message,
                             payloadBytes = payloadBuffer.copyOf(),
                             crc8 = completedByte,
                             contrast = lastContrast,
-                            timestampNs = timestampNs
+                            timestampNs = timestampNs,
+                            detectedBitDurationMs = bitMs
                         )
                     )
                 } else {
                     events.add(
                         Event.CrcError(
                             expectedCrc = computedCrc,
-                            actualCrc = completedCrcByte(completedByte),
+                            actualCrc = completedByte,
                             payloadLength = expectedPayloadLength,
                             timestampNs = timestampNs
                         )
                     )
                 }
                 state = State.SEARCHING_SYNC
-                syncCount = 0
+                rawPulseCount = 0
                 resetFrameState()
             }
 
@@ -336,30 +517,10 @@ class OpticalSignalDecoder(
         }
     }
 
-    private fun completedCrcByte(b: Byte): Byte = b
-
     private fun abortToSync() {
         state = State.SEARCHING_SYNC
         resetFrameState()
-        estimatedHalfBitNs = nominalHalfBitNs
-    }
-
-    private fun appendToSyncRing(bit: Boolean) {
-        if (syncCount < syncLen) {
-            syncRing[syncCount++] = bit
-        } else {
-            System.arraycopy(syncRing, 1, syncRing, 0, syncLen - 1)
-            syncRing[syncLen - 1] = bit
-        }
-    }
-
-    private fun isSyncMatched(): Boolean {
-        if (syncCount < syncLen) return false
-        val expected = PacketFramer.SYNC_HALF_BITS
-        for (i in 0 until syncLen) {
-            if (syncRing[i] != expected[i]) return false
-        }
-        return true
+        estimatedHalfBitNs = lockedHalfBitNs
     }
 
     private fun remainingHalfBitsInFrame(): Int {

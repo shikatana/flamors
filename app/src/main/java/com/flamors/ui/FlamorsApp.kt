@@ -77,8 +77,14 @@ fun FlamorsApp(viewModel: MainViewModel = viewModel()) {
                             color = DimRedText
                         )
                     }
+                    val rateLabel = when (activeMode) {
+                        AppMode.TX -> "${bitDurationMs}ms"
+                        AppMode.RX -> rxState.detectedBps?.let { bps ->
+                            "AUTO · ${"%.1f".format(bps)} bps"
+                        } ?: "AUTO BPS"
+                    }
                     Text(
-                        text = "${bitDurationMs}ms",
+                        text = rateLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = BrightRedText
                     )
@@ -129,10 +135,8 @@ fun FlamorsApp(viewModel: MainViewModel = viewModel()) {
 
             AppMode.RX -> RxScreen(
                 rxState = rxState,
-                bitDurationMs = bitDurationMs,
                 onStartReceiver = viewModel::startReceiver,
                 onStopReceiver = viewModel::stopReceiver,
-                onBitDurationChange = viewModel::updateBitDurationMs,
                 onRoiFractionChange = viewModel::setRoiFraction,
                 onExposureMultiplierChange = viewModel::setExposureMultiplier,
                 onResetDecoder = viewModel::resetDecoder,

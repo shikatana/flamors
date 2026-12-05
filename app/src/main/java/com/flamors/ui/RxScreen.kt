@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,8 +40,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -78,15 +77,14 @@ import com.flamors.ui.theme.SoftRedText
 import com.flamors.ui.theme.TacticalBorder
 import com.flamors.ui.theme.TacticalRed
 import kotlin.math.min
-import kotlin.math.roundToInt
+
+private val DecodedAccent = Color(0xFF66BB6A)
 
 @Composable
 fun RxScreen(
     rxState: RxUiState,
-    bitDurationMs: Int,
     onStartReceiver: (SurfaceTexture) -> Unit,
     onStopReceiver: () -> Unit,
-    onBitDurationChange: (Int) -> Unit,
     onRoiFractionChange: (Float) -> Unit,
     onExposureMultiplierChange: (Int) -> Unit,
     onResetDecoder: () -> Unit,
@@ -139,15 +137,16 @@ fun RxScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .aspectRatio(1.15f)
+                .aspectRatio(1.25f)
                 .clip(RoundedCornerShape(10.dp))
                 .background(PitchBlack)
                 .border(
                     width = 1.5.dp,
-                    color = when {
-                        rxState.decoderState != OpticalSignalDecoder.State.SEARCHING_SYNC -> AmberSignal
-                        rxState.digitalState -> CrimsonGlow
-                        else -> TacticalBorder
+                    color = when (rxState.rxStatus) {
+                        RxStatus.DECODED -> DecodedAccent
+                        RxStatus.RECEIVING, RxStatus.CRC_ERROR -> AmberSignal
+                        RxStatus.SYNCING -> CrimsonGlow
+                        RxStatus.IDLE -> if (rxState.digitalState) CrimsonGlow else TacticalBorder
                     },
                     shape = RoundedCornerShape(10.dp)
                 )
@@ -196,12 +195,12 @@ fun RxScreen(
                 )
             }
 
-            // Bottom HUD decoder status & luma readout
+            // Bottom HUD live status indicator & luma readout
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .background(Color(0xB8000000))
+                    .background(Color(0xC2000000))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -210,20 +209,9 @@ fun RxScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val statusLabel = when (rxState.decoderState) {
-                        OpticalSignalDecoder.State.SEARCHING_SYNC -> "SEARCHING PREAMBLE"
-                        OpticalSignalDecoder.State.RECEIVING_LENGTH -> "SYNC LOCKED · LEN"
-                        OpticalSignalDecoder.State.RECEIVING_PAYLOAD -> "RECEIVING PAYLOAD"
-                        OpticalSignalDecoder.State.RECEIVING_CRC -> "VERIFYING CRC-8"
-                    }
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (rxState.decoderState == OpticalSignalDecoder.State.SEARCHING_SYNC) {
-                            SoftRedText
-                        } else {
-                            AmberSignal
-                        }
+                    RxLiveStatusBadge(
+                        rxStatus = rxState.rxStatus,
+                        decoderState = rxState.decoderState
                     )
                     Text(
                         text = "Y:${"%.1f".format(rxState.meanLuma)}  PK:${rxState.peakLuma}  Δ:${"%.1f".format(rxState.contrast)}",
@@ -262,6 +250,109 @@ fun RxScreen(
             }
         }
 
+        // Decoded Messages Feed (placed directly below viewfinder so decoded text is always visible)
+        Surface(
+            color = ObsidianSurface,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(
+                1.dp,
+                if (rxState.rxStatus == RxStatus.DECODED) DecodedAccent else TacticalBorder
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "DECODED MESSAGES (${rxState.receivedMessages.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (rxState.receivedMessages.isNotEmpty()) BrightRedText else DimRedText
+                    )
+                    if (rxState.receivedMessages.isNotEmpty()) {
+                        IconButton(
+                            onClick = onClearMessages,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Clear decoded messages",
+                                tint = DimRedText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (rxState.receivedMessages.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(PitchBlack, RoundedCornerShape(6.dp))
+                            .border(1.dp, Color(0xFF240909), RoundedCornerShape(6.dp))
+                            .padding(14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Aim reticle at distant flashlight.\nAuto-baud locks on preamble · CRC-8 verified text appears here.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = DimRedText
+                        )
+                    }
+                } else {
+                    rxState.receivedMessages.forEach { msg ->
+                        val msgBps = if (msg.detectedBitDurationMs > 0f) {
+                            1000f / msg.detectedBitDurationMs
+                        } else {
+                            0f
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PitchBlack, RoundedCornerShape(6.dp))
+                                .border(1.dp, TacticalBorder, RoundedCornerShape(6.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${msg.timeLabel} · ${msg.byteLength}B · ${"%.1f".format(msgBps)} bps · CRC ${msg.crcHex} OK",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TacticalRed
+                                )
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(msg.text)) },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy message",
+                                        tint = DimRedText,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = msg.text.ifEmpty { "<EMPTY PAYLOAD>" },
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = BrightRedText
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Real-time ROI Luma vs Adaptive Threshold Oscilloscope
         Surface(
             color = ObsidianSurface,
@@ -285,7 +376,7 @@ fun RxScreen(
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "CRC ERR:${rxState.crcErrorCount}  PLL:${"%.0f".format(rxState.estimatedBitDurationMs)}ms",
+                            text = "CRC:${rxState.crcErrorCount}  MAN:${rxState.manchesterErrorCount}",
                             style = MaterialTheme.typography.labelSmall,
                             color = DimRedText
                         )
@@ -307,7 +398,7 @@ fun RxScreen(
                     samples = rxState.waveform,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(78.dp)
+                        .height(74.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(PitchBlack)
                         .border(1.dp, Color(0xFF280A0A), RoundedCornerShape(6.dp))
@@ -315,7 +406,7 @@ fun RxScreen(
             }
         }
 
-        // RX Tuning Controls (Bit Rate, Reticle ROI Size, Night-Lock Exposure Trim)
+        // RX Auto-Baud Readout & Optical Controls (Reticle ROI Size, Night-Lock Exposure Trim)
         Surface(
             color = ObsidianSurface,
             shape = RoundedCornerShape(10.dp),
@@ -328,34 +419,23 @@ fun RxScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("RX BIT RATE", style = MaterialTheme.typography.labelMedium, color = DimRedText)
+                    Text("AUTO-BAUD RX", style = MaterialTheme.typography.labelMedium, color = DimRedText)
+                    val detectedMs = rxState.detectedBitDurationMs
+                    val detectedBps = rxState.detectedBps
+                    val baudText = if (detectedMs != null && detectedBps != null) {
+                        "${"%.1f".format(detectedBps)} bps (${"%.0f".format(detectedMs)} ms/bit)"
+                    } else {
+                        "SCANNING · 4–20 bps (50–250 ms)"
+                    }
                     Text(
-                        text = "${bitDurationMs} ms/bit (${"%.1f".format(1000f / bitDurationMs)} bps)",
+                        text = baudText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = BrightRedText
+                        color = if (detectedBps != null) BrightRedText else SoftRedText
                     )
                 }
-
-                Slider(
-                    value = bitDurationMs.toFloat(),
-                    onValueChange = { raw ->
-                        val snapped = ((raw / 10f).roundToInt() * 10).coerceIn(
-                            OpticalSignalDecoder.MIN_BIT_DURATION_MS,
-                            OpticalSignalDecoder.MAX_BIT_DURATION_MS
-                        )
-                        onBitDurationChange(snapped)
-                    },
-                    valueRange = OpticalSignalDecoder.MIN_BIT_DURATION_MS.toFloat()..
-                        OpticalSignalDecoder.MAX_BIT_DURATION_MS.toFloat(),
-                    steps = 19,
-                    colors = SliderDefaults.colors(
-                        thumbColor = CrimsonGlow,
-                        activeTrackColor = TacticalRed,
-                        inactiveTrackColor = ObsidianSurfaceElevated
-                    )
-                )
 
                 // ROI Size Selector
                 Row(
@@ -412,101 +492,50 @@ fun RxScreen(
                 }
             }
         }
+    }
+}
 
-        // Decoded Messages Feed
-        Surface(
-            color = ObsidianSurface,
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, TacticalBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "DECODED MESSAGES (${rxState.receivedMessages.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = DimRedText
-                    )
-                    if (rxState.receivedMessages.isNotEmpty()) {
-                        IconButton(
-                            onClick = onClearMessages,
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.DeleteOutline,
-                                contentDescription = "Clear decoded messages",
-                                tint = DimRedText,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
-
-                if (rxState.receivedMessages.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(PitchBlack, RoundedCornerShape(6.dp))
-                            .border(1.dp, Color(0xFF240909), RoundedCornerShape(6.dp))
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Aim reticle at distant flashlight.\nCRC-8 verified messages appear here.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = DimRedText
-                        )
-                    }
-                } else {
-                    rxState.receivedMessages.forEach { msg ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(PitchBlack, RoundedCornerShape(6.dp))
-                                .border(1.dp, TacticalBorder, RoundedCornerShape(6.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${msg.timeLabel} · ${msg.byteLength}B · CRC ${msg.crcHex} OK",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TacticalRed
-                                )
-                                IconButton(
-                                    onClick = { clipboard.setText(AnnotatedString(msg.text)) },
-                                    modifier = Modifier.size(24.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ContentCopy,
-                                        contentDescription = "Copy message",
-                                        tint = DimRedText,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = msg.text.ifEmpty { "<EMPTY PAYLOAD>" },
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = BrightRedText
-                            )
-                        }
-                    }
-                }
+@Composable
+private fun RxLiveStatusBadge(
+    rxStatus: RxStatus,
+    decoderState: OpticalSignalDecoder.State
+) {
+    val (label, accentColor) = when (rxStatus) {
+        RxStatus.IDLE -> "IDLE" to DimRedText
+        RxStatus.SYNCING -> "SYNCING" to CrimsonGlow
+        RxStatus.RECEIVING -> {
+            val phase = when (decoderState) {
+                OpticalSignalDecoder.State.RECEIVING_LENGTH -> "RECEIVING · LEN"
+                OpticalSignalDecoder.State.RECEIVING_PAYLOAD -> "RECEIVING · DATA"
+                OpticalSignalDecoder.State.RECEIVING_CRC -> "RECEIVING · CRC"
+                OpticalSignalDecoder.State.SEARCHING_SYNC -> "RECEIVING"
             }
+            phase to AmberSignal
         }
+        RxStatus.DECODED -> "DECODED" to DecodedAccent
+        RxStatus.CRC_ERROR -> "CRC ERROR" to AmberSignal
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .background(ObsidianSurface, RoundedCornerShape(4.dp))
+            .border(1.dp, accentColor.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 7.dp, vertical = 2.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(accentColor)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = accentColor
+        )
     }
 }
 
