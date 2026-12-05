@@ -2,11 +2,13 @@ package com.flamors.protocol
 
 /**
  * Real-time streaming optical signal decoder with automatic bit-rate detection (auto-baud):
- *   ROI Luma samples -> AdaptiveThreshold -> Preamble/SFD Auto-Baud Pulse Matcher ->
- *   Edge-based PLL Clock Recovery -> Manchester Decoder -> Frame Assembler -> CRC-8 Verification.
+ *   ROI Luma samples (hardware ns timestamps) -> AdaptiveThreshold (Schmitt-trigger hysteresis) ->
+ *   Rising-to-Rising / Falling-to-Falling Preamble & SFD Auto-Baud Matcher (asymmetry-cancelling) ->
+ *   Bias-Compensated Edge PLL Clock Recovery -> Manchester Decoder -> Frame Assembler -> CRC-8.
  *
  * Automatically locks onto any transmitter bit duration in [MIN_BIT_DURATION_MS, MAX_BIT_DURATION_MS]
- * (50 ms - 250 ms, i.e. 4 bps - 20 bps) from the incoming Preamble (0xAA) + SFD (0x7E) pulse ratios.
+ * (50 ms - 250 ms, i.e. 4 bps - 20 bps) from the incoming Preamble (0xAA) + SFD (0x7E) pulse ratios,
+ * cancelling out asymmetric flashlight turn-on vs. turn-off latency.
  */
 class OpticalSignalDecoder(
     bitDurationMs: Int = DEFAULT_BIT_DURATION_MS,
@@ -18,22 +20,25 @@ class OpticalSignalDecoder(
         const val DEFAULT_BIT_DURATION_MS = 100
 
         private const val PLL_ALPHA = 0.15
-        private const val PLL_MIN_FACTOR = 0.70
-        private const val PLL_MAX_FACTOR = 1.30
+        private const val PLL_MIN_FACTOR = 0.65
+        private const val PLL_MAX_FACTOR = 1.35
 
-        private const val GLITCH_THRESHOLD_FACTOR = 0.35
-        private const val SHORT_LONG_BOUNDARY_FACTOR = 1.45
-        private const val LONG_IDLE_BOUNDARY_FACTOR = 2.65
+        // Relaxed Manchester timing boundaries (+/-35-40% tolerance around 1T and 2T)
+        private const val GLITCH_THRESHOLD_FACTOR = 0.30
+        private const val SHORT_LONG_BOUNDARY_FACTOR = 1.50
+        private const val LONG_IDLE_BOUNDARY_FACTOR = 2.80
 
-        // Auto-baud search bounds covering 50..250 ms/bit (25..125 ms half-bit) plus +/-22% tolerance
-        private const val AUTO_BAUD_MIN_BIT_MS = 39.0
-        private const val AUTO_BAUD_MAX_BIT_MS = 305.0
-        private const val SEARCH_MIN_PULSE_NS = 8_000_000L       // 8 ms glitch floor during sync search
-        private const val SEARCH_MAX_PULSE_NS = 400_000_000L     // 400 ms idle reset during sync search
+        // Auto-baud search bounds covering 50..250 ms/bit (25..125 ms half-bit) plus generous margin
+        private const val AUTO_BAUD_MIN_BIT_MS = 35.0
+        private const val AUTO_BAUD_MAX_BIT_MS = 330.0
+        private const val SEARCH_MIN_PULSE_NS = 7_000_000L       // 7 ms glitch floor during sync search
+        private const val SEARCH_MAX_PULSE_NS = 450_000_000L     // 450 ms idle reset during sync search
         private const val SIGNAL_ACTIVE_TIMEOUT_NS = 650_000_000L
 
         // Pulse-ratio sync matcher for trailing Preamble (1010) + SFD (01111110):
         // 18 alternating pulses starting with LOW (L L, H H, L L, H, L, H H, 10x 1T, L L, H[H]).
+        // Indices 0..15 consist of exactly 8 LOW pulses (10T nominal) and 8 HIGH pulses (10T nominal),
+        // forming 8 full rising-to-rising / falling-to-falling cycles totaling 20T with zero asymmetry error.
         private const val SYNC_PULSE_COUNT = 18
         private const val RAW_PULSE_CAPACITY = 24
         private val SYNC_LONG_INDICES = booleanArrayOf(
@@ -63,6 +68,14 @@ class OpticalSignalDecoder(
         RECEIVING_LENGTH,
         RECEIVING_PAYLOAD,
         RECEIVING_CRC
+    }
+
+    enum class FailureReason {
+        NONE,
+        NO_PREAMBLE,
+        SFD_FAIL,
+        LENGTH_ERR,
+        CRC_FAIL
     }
 
     sealed class Event {
@@ -120,6 +133,8 @@ class OpticalSignalDecoder(
         val detectedBps: Float?,
         val signalActive: Boolean,
         val frameProgress: Float,
+        val lastFailureReason: FailureReason,
+        val lastRawBitCount: Int,
         val events: List<Event>
     )
 
@@ -127,6 +142,7 @@ class OpticalSignalDecoder(
         bitDurationMs.coerceIn(MIN_BIT_DURATION_MS, MAX_BIT_DURATION_MS) * 500_000.0
     private var lockedHalfBitNs: Double = nominalHalfBitNs
     private var estimatedHalfBitNs: Double = nominalHalfBitNs
+    private var asymmetryBiasNs: Double = 0.0
     private var detectedBitDurationMs: Float? = null
 
     var state: State = State.SEARCHING_SYNC
@@ -140,6 +156,13 @@ class OpticalSignalDecoder(
     private val rawPulseStates = BooleanArray(RAW_PULSE_CAPACITY)
     private val rawPulseDurationsNs = LongArray(RAW_PULSE_CAPACITY)
     private var rawPulseCount = 0
+
+    // Diagnostic telemetry
+    private var preamblePreviewSeen = false
+    private var burstPulseCount = 0
+    private var currentFrameBitCount = 0
+    private var lastFailureReason: FailureReason = FailureReason.NONE
+    private var lastRawBitCount: Int = 0
 
     // Active frame reception buffers
     private var pendingFirstHalf: Boolean? = null
@@ -159,16 +182,26 @@ class OpticalSignalDecoder(
 
     fun getDetectedBitDurationMs(): Float? = detectedBitDurationMs
 
+    fun getLastFailureReason(): FailureReason = lastFailureReason
+
+    fun getLastRawBitCount(): Int = lastRawBitCount
+
     fun reset() {
         adaptiveThreshold.reset()
         lockedHalfBitNs = nominalHalfBitNs
         estimatedHalfBitNs = nominalHalfBitNs
+        asymmetryBiasNs = 0.0
         detectedBitDurationMs = null
         state = State.SEARCHING_SYNC
         lastEdgeNs = 0L
         lastEdgeState = false
         lastContrast = 0f
         rawPulseCount = 0
+        preamblePreviewSeen = false
+        burstPulseCount = 0
+        currentFrameBitCount = 0
+        lastFailureReason = FailureReason.NONE
+        lastRawBitCount = 0
         resetFrameState()
     }
 
@@ -194,6 +227,11 @@ class OpticalSignalDecoder(
             )
         } else if (state != State.SEARCHING_SYNC && lastEdgeNs != 0L) {
             handleNonEdgeTimeoutCheck(sample.timestampNs, events)
+        } else if (state == State.SEARCHING_SYNC && burstPulseCount > 0 && lastEdgeNs != 0L) {
+            val idleNs = timestampNs - lastEdgeNs
+            if (idleNs > SIGNAL_ACTIVE_TIMEOUT_NS) {
+                finalizeFailedSearchBurst()
+            }
         }
 
         val isSignalActive = lastEdgeNs != 0L && (timestampNs - lastEdgeNs) in 0L..SIGNAL_ACTIVE_TIMEOUT_NS
@@ -208,8 +246,24 @@ class OpticalSignalDecoder(
             detectedBps = detectedBps,
             signalActive = isSignalActive,
             frameProgress = computeFrameProgress(),
+            lastFailureReason = lastFailureReason,
+            lastRawBitCount = lastRawBitCount,
             events = events
         )
+    }
+
+    private fun finalizeFailedSearchBurst() {
+        if (burstPulseCount >= 4) {
+            lastFailureReason = if (preamblePreviewSeen || burstPulseCount >= SYNC_PULSE_COUNT) {
+                FailureReason.SFD_FAIL
+            } else {
+                FailureReason.NO_PREAMBLE
+            }
+            lastRawBitCount = burstPulseCount
+        }
+        rawPulseCount = 0
+        burstPulseCount = 0
+        preamblePreviewSeen = false
     }
 
     private fun handleEdge(edgeTimestampNs: Long, newState: Boolean, events: MutableList<Event>) {
@@ -229,13 +283,15 @@ class OpticalSignalDecoder(
                 return
             }
             if (dtLong > SEARCH_MAX_PULSE_NS) {
-                rawPulseCount = 0
+                finalizeFailedSearchBurst()
                 lastEdgeNs = edgeTimestampNs
                 lastEdgeState = newState
                 return
             }
 
             appendRawPulse(pulseState, dtLong)
+            burstPulseCount++
+            lastRawBitCount = burstPulseCount
             updatePreamblePreviewEstimate()
             tryMatchSyncFromRawPulses(edgeTimestampNs, events)
 
@@ -251,22 +307,26 @@ class OpticalSignalDecoder(
             rawPulseCount = 0
         }
 
-        if (dt < GLITCH_THRESHOLD_FACTOR * estimatedHalfBitNs) {
+        // Compensate asymmetric flashlight turn-on vs. turn-off bias measured during preamble+SFD
+        val compensatedDt = (if (pulseState) dt - asymmetryBiasNs else dt + asymmetryBiasNs)
+            .coerceAtLeast(0.20 * estimatedHalfBitNs)
+
+        if (compensatedDt < GLITCH_THRESHOLD_FACTOR * estimatedHalfBitNs) {
             // Too brief to be a real chip; update state without corrupting PLL
             lastEdgeState = newState
             return
         }
 
         when {
-            dt < SHORT_LONG_BOUNDARY_FACTOR * estimatedHalfBitNs -> {
-                if (dt >= 0.55 * estimatedHalfBitNs) {
-                    updatePll(dt)
+            compensatedDt < SHORT_LONG_BOUNDARY_FACTOR * estimatedHalfBitNs -> {
+                if (compensatedDt >= 0.55 * estimatedHalfBitNs) {
+                    updatePll(compensatedDt)
                 }
                 pushHalfBit(pulseState, edgeTimestampNs, events)
             }
 
-            dt < LONG_IDLE_BOUNDARY_FACTOR * estimatedHalfBitNs -> {
-                updatePll(dt / 2.0)
+            compensatedDt < LONG_IDLE_BOUNDARY_FACTOR * estimatedHalfBitNs -> {
+                updatePll(compensatedDt / 2.0)
                 pushHalfBit(pulseState, edgeTimestampNs, events)
                 pushHalfBit(pulseState, edgeTimestampNs, events)
             }
@@ -280,6 +340,7 @@ class OpticalSignalDecoder(
                     }
                 }
                 if (state != State.SEARCHING_SYNC) {
+                    recordFrameAbortFailure(isTimeout = true)
                     events.add(Event.FrameTimeout(edgeTimestampNs))
                     abortToSync()
                 }
@@ -288,6 +349,16 @@ class OpticalSignalDecoder(
 
         lastEdgeNs = edgeTimestampNs
         lastEdgeState = newState
+    }
+
+    private fun recordFrameAbortFailure(isTimeout: Boolean) {
+        lastFailureReason = when (state) {
+            State.RECEIVING_LENGTH -> FailureReason.LENGTH_ERR
+            State.RECEIVING_PAYLOAD -> if (isTimeout) FailureReason.LENGTH_ERR else FailureReason.CRC_FAIL
+            State.RECEIVING_CRC -> FailureReason.CRC_FAIL
+            State.SEARCHING_SYNC -> lastFailureReason
+        }
+        lastRawBitCount = currentFrameBitCount
     }
 
     private fun appendRawPulse(pulseState: Boolean, durationNs: Long) {
@@ -304,34 +375,37 @@ class OpticalSignalDecoder(
     }
 
     /**
-     * Provides an early bit-duration preview while the 0xAA preamble's consecutive 2T pulses
-     * are arriving, before SFD finishes locking.
+     * Measures rising-to-rising / falling-to-falling pair intervals (`pulse[i] + pulse[i+1]`)
+     * during the 0xAA preamble so asymmetric flashlight turn-on vs. turn-off latency cancels out.
      */
     private fun updatePreamblePreviewEstimate() {
         if (rawPulseCount < 4) return
         val start = rawPulseCount - 4
-        var sum = 0.0
-        for (i in start until rawPulseCount) {
-            if (i > start && rawPulseStates[i] == rawPulseStates[i - 1]) return
-            sum += rawPulseDurationsNs[i].toDouble()
+        for (i in start + 1 until rawPulseCount) {
+            if (rawPulseStates[i] == rawPulseStates[i - 1]) return
         }
-        val avgPulseNs = sum / 4.0
-        val avgPulseMs = avgPulseNs / 1_000_000.0
-        if (avgPulseMs !in AUTO_BAUD_MIN_BIT_MS..AUTO_BAUD_MAX_BIT_MS) return
 
-        // Verify all 4 pulses are consistent (within +/-25% of their mean)
-        for (i in start until rawPulseCount) {
-            val ratio = rawPulseDurationsNs[i].toDouble() / avgPulseNs
-            if (ratio < 0.75 || ratio > 1.25) return
-        }
-        // During 0xAA preamble, each pulse is 2T (1 full bit) -> half-bit is avgPulseNs / 2
-        estimatedHalfBitNs = avgPulseNs / 2.0
+        // Each adjacent (LOW + HIGH) or (HIGH + LOW) pair spans 4T = 2 bit durations during 0xAA
+        val pair1Ns = (rawPulseDurationsNs[start] + rawPulseDurationsNs[start + 1]).toDouble()
+        val pair2Ns = (rawPulseDurationsNs[start + 2] + rawPulseDurationsNs[start + 3]).toDouble()
+        val avgPairNs = (pair1Ns + pair2Ns) * 0.5
+        val bitDurationMs = (avgPairNs * 0.5) / 1_000_000.0
+        if (bitDurationMs !in AUTO_BAUD_MIN_BIT_MS..AUTO_BAUD_MAX_BIT_MS) return
+
+        // Verify the two full-cycle intervals agree within +/-35%
+        val ratio1 = pair1Ns / avgPairNs
+        val ratio2 = pair2Ns / avgPairNs
+        if (ratio1 !in 0.65..1.35 || ratio2 !in 0.65..1.35) return
+
+        estimatedHalfBitNs = avgPairNs / 4.0
+        preamblePreviewSeen = true
     }
 
     /**
      * Matches the 18-pulse scale-invariant signature of trailing Preamble (`1010`) + SFD (`01111110`)
-     * directly from raw edge-to-edge pulse durations, automatically detecting `bitDurationMs` across
-     * the full 50 ms - 250 ms range.
+     * directly from raw edge-to-edge pulse durations. Uses rising-to-rising / falling-to-falling
+     * cycle sums to cancel asymmetric flashlight turn-on vs. turn-off latency and estimates the
+     * per-pulse asymmetry bias for downstream Manchester decoding.
      */
     private fun tryMatchSyncFromRawPulses(edgeTimestampNs: Long, events: MutableList<Event>): Boolean {
         if (rawPulseCount < SYNC_PULSE_COUNT) return false
@@ -346,39 +420,78 @@ class OpticalSignalDecoder(
         // If a preceding pulse exists (the first half of chip 0), it must be HIGH
         if (base > 0 && !rawPulseStates[base - 1]) return false
 
-        // Pulses 0..16 always span exactly 22 half-bits regardless of LENGTH MSB
-        var sumFirst17 = 0.0
-        for (i in 0 until 17) {
-            sumFirst17 += rawPulseDurationsNs[base + i].toDouble()
+        // Indices 0..15 contain exactly 8 LOW pulses (10T nominal) and 8 HIGH pulses (10T nominal).
+        // Summing all 8 full cycles (20T) cancels out asymmetric turn-on/turn-off latency completely.
+        var sumLow0to15 = 0.0
+        var sumHigh0to15 = 0.0
+        for (i in 0 until 16) {
+            val d = rawPulseDurationsNs[base + i].toDouble()
+            if (i % 2 == 0) {
+                sumLow0to15 += d
+            } else {
+                sumHigh0to15 += d
+            }
         }
-        val candidateT = sumFirst17 / 22.0
+        val sum0to15 = sumLow0to15 + sumHigh0to15
+        val candidateT = sum0to15 / 20.0
         val candidateBitMs = (candidateT * 2.0) / 1_000_000.0
         if (candidateBitMs !in AUTO_BAUD_MIN_BIT_MS..AUTO_BAUD_MAX_BIT_MS) return false
 
-        // Validate every pulse ratio in indices 0..16 against expected 1T / 2T pattern
+        // Estimate per-pulse asymmetry bias conservatively by cross-checking 2T pulses vs. 1T pulses.
+        // Real flashlight turn-on/turn-off lag shifts both 1T and 2T pulses in the same direction,
+        // whereas frame-rate beat aliasing (e.g. 30 FPS at 100 ms/bit) only skews 1T pulses while 2T stays symmetric.
+        val avgLow2T = (rawPulseDurationsNs[base + 0] + rawPulseDurationsNs[base + 2] + rawPulseDurationsNs[base + 16]) / 3.0
+        val avgHigh2T = (rawPulseDurationsNs[base + 1] + rawPulseDurationsNs[base + 5]) / 2.0
+        val biasFrom2T = (avgHigh2T - avgLow2T) * 0.5
+
+        var sumLow1T = 0.0
+        var sumHigh1T = 0.0
+        for (i in 0 until 16) {
+            if (!SYNC_LONG_INDICES[i]) {
+                val d = rawPulseDurationsNs[base + i].toDouble()
+                if (i % 2 == 0) sumLow1T += d else sumHigh1T += d
+            }
+        }
+        val biasFrom1T = ((sumHigh1T / 6.0) - (sumLow1T / 6.0)) * 0.5
+
+        val estimatedBiasNs = if ((biasFrom2T > 0.0 && biasFrom1T > 0.0) || (biasFrom2T < 0.0 && biasFrom1T < 0.0)) {
+            val conservativeMag = minOf(kotlin.math.abs(biasFrom2T), kotlin.math.abs(biasFrom1T))
+            val signed = if (biasFrom2T >= 0.0) conservativeMag else -conservativeMag
+            signed.coerceIn(-0.45 * candidateT, 0.45 * candidateT)
+        } else {
+            0.0
+        }
+
+        // Validate every bias-compensated pulse ratio in indices 0..16 (+/-35-40% tolerance)
         for (i in 0 until 17) {
-            val ratio = rawPulseDurationsNs[base + i].toDouble() / candidateT
+            val rawNs = rawPulseDurationsNs[base + i].toDouble()
+            val isHigh = (i % 2 == 1)
+            val adjNs = if (isHigh) rawNs - estimatedBiasNs else rawNs + estimatedBiasNs
+            val ratio = adjNs / candidateT
             if (SYNC_LONG_INDICES[i]) {
-                if (ratio < 1.38 || ratio > 2.75) return false
+                if (ratio < 1.30 || ratio > 2.85) return false
             } else {
-                if (ratio < 0.40 || ratio > 1.50) return false
+                if (ratio < 0.40 || ratio > 1.55) return false
             }
         }
 
-        // Index 17 is HIGH: 1T if LENGTH MSB == 0 (0..127 bytes), or 2T if LENGTH MSB == 1 (128..255 bytes)
-        val lastPulseNs = rawPulseDurationsNs[base + 17].toDouble()
-        val lastRatio = lastPulseNs / candidateT
+        // Index 17 is HIGH: 1T if LENGTH MSB == 0 (0..127 bytes), or 2T if LENGTH MSB == 1 (128..255 bytes).
+        // Note: pulse 16 (LOW) + pulse 17 (HIGH) is also a full cycle whose asymmetry cancels out.
+        val pulse16Ns = rawPulseDurationsNs[base + 16].toDouble()
+        val pulse17Ns = rawPulseDurationsNs[base + 17].toDouble()
+        val adjPulse17Ns = pulse17Ns - estimatedBiasNs
+        val lastRatio = adjPulse17Ns / candidateT
         val trailingHighChipForLength: Boolean
         val refinedHalfBitNs: Double
 
         when {
-            lastRatio in 0.40..1.48 -> {
+            lastRatio in 0.40..1.50 -> {
                 trailingHighChipForLength = false
-                refinedHalfBitNs = (sumFirst17 + lastPulseNs) / 23.0
+                refinedHalfBitNs = (sum0to15 + pulse16Ns + pulse17Ns) / 23.0
             }
-            lastRatio in 1.48..2.75 -> {
+            lastRatio in 1.50..2.85 -> {
                 trailingHighChipForLength = true
-                refinedHalfBitNs = (sumFirst17 + lastPulseNs) / 24.0
+                refinedHalfBitNs = (sum0to15 + pulse16Ns + pulse17Ns) / 24.0
             }
             else -> return false
         }
@@ -386,11 +499,15 @@ class OpticalSignalDecoder(
         val finalBitMs = (refinedHalfBitNs * 2.0 / 1_000_000.0).toFloat()
         if (finalBitMs < AUTO_BAUD_MIN_BIT_MS || finalBitMs > AUTO_BAUD_MAX_BIT_MS) return false
 
-        // Lock auto-baud bit timing and enter frame reception
+        // Lock auto-baud bit timing & asymmetry compensation and enter frame reception
         lockedHalfBitNs = refinedHalfBitNs
         estimatedHalfBitNs = refinedHalfBitNs
+        asymmetryBiasNs = estimatedBiasNs
         detectedBitDurationMs = finalBitMs
         rawPulseCount = 0
+        burstPulseCount = 0
+        preamblePreviewSeen = false
+        currentFrameBitCount = 0
         resetFrameState()
         state = State.RECEIVING_LENGTH
         events.add(Event.SyncLocked(timestampNs = edgeTimestampNs, detectedBitDurationMs = finalBitMs))
@@ -414,7 +531,8 @@ class OpticalSignalDecoder(
             pushHalfBit(lastEdgeState, nowNs, events)
             return
         }
-        if (elapsed >= 3.2 * estimatedHalfBitNs) {
+        if (elapsed >= 3.4 * estimatedHalfBitNs) {
+            recordFrameAbortFailure(isTimeout = true)
             events.add(Event.FrameTimeout(nowNs))
             abortToSync()
         }
@@ -440,6 +558,7 @@ class OpticalSignalDecoder(
         pendingFirstHalf = null
         val decodedBit = ManchesterCodec.decodeHalfBitPair(first, halfBit)
         if (decodedBit == null) {
+            recordFrameAbortFailure(isTimeout = false)
             events.add(Event.ManchesterViolation(timestampNs))
             abortToSync()
             // Re-check raw pulse window in case a new preamble+SFD just finished
@@ -453,6 +572,8 @@ class OpticalSignalDecoder(
     private fun pushLogicalBit(bit: Boolean, timestampNs: Long, events: MutableList<Event>) {
         currentByteAccumulator = (currentByteAccumulator shl 1) or if (bit) 1 else 0
         currentByteBitCount++
+        currentFrameBitCount++
+        lastRawBitCount = currentFrameBitCount
 
         if (currentByteBitCount < 8) return
 
@@ -488,6 +609,7 @@ class OpticalSignalDecoder(
                 if (computedCrc == completedByte) {
                     val message = String(payloadBuffer, Charsets.UTF_8)
                     val bitMs = detectedBitDurationMs ?: (estimatedHalfBitNs / 500_000.0).toFloat()
+                    lastFailureReason = FailureReason.NONE
                     events.add(
                         Event.PacketReceived(
                             message = message,
@@ -499,6 +621,7 @@ class OpticalSignalDecoder(
                         )
                     )
                 } else {
+                    lastFailureReason = FailureReason.CRC_FAIL
                     events.add(
                         Event.CrcError(
                             expectedCrc = computedCrc,
@@ -510,6 +633,8 @@ class OpticalSignalDecoder(
                 }
                 state = State.SEARCHING_SYNC
                 rawPulseCount = 0
+                burstPulseCount = 0
+                preamblePreviewSeen = false
                 resetFrameState()
             }
 
@@ -521,6 +646,7 @@ class OpticalSignalDecoder(
         state = State.SEARCHING_SYNC
         resetFrameState()
         estimatedHalfBitNs = lockedHalfBitNs
+        asymmetryBiasNs = 0.0
     }
 
     private fun remainingHalfBitsInFrame(): Int {

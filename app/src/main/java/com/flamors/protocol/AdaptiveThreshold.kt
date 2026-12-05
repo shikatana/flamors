@@ -3,21 +3,35 @@ package com.flamors.protocol
 import kotlin.math.exp
 
 /**
- * Adaptive envelope tracker with Schmitt-trigger hysteresis and sub-frame linear edge
- * interpolation for optical OOK/Manchester reception.
+ * Adaptive envelope tracker with explicit Schmitt-trigger hysteresis (`highThreshold` /
+ * `lowThreshold`, defaulting to 60% and 40% of the recent peak-to-peak range) and sub-frame
+ * linear edge interpolation in hardware nanosecond timestamps.
  *
- * Tracks fast-attack / slow-decay min & max luminance envelopes so the midpoint threshold
- * automatically adapts to distant flashlights, ambient illumination drift, and sensor noise.
+ * Tracks fast-attack / slow-decay min & max luminance envelopes so the Schmitt thresholds
+ * automatically adapt to distant flashlights, ambient illumination drift, slow LED fall-off,
+ * and sensor noise without generating false edges.
  */
 class AdaptiveThreshold(
     private val minContrast: Float = 8.0f,
     private val decayTauMs: Float = 1800f,
-    private val hysteresisRatio: Float = 0.15f
+    private val highThresholdFraction: Float = 0.60f,
+    private val lowThresholdFraction: Float = 0.40f
 ) {
+    init {
+        require(lowThresholdFraction in 0.05f..0.90f) {
+            "lowThresholdFraction must be in [0.05, 0.90], got $lowThresholdFraction"
+        }
+        require(highThresholdFraction in 0.10f..0.95f && highThresholdFraction > lowThresholdFraction) {
+            "highThresholdFraction must exceed lowThresholdFraction ($lowThresholdFraction < $highThresholdFraction)"
+        }
+    }
+
     data class Sample(
         val timestampNs: Long,
         val luma: Float,
         val threshold: Float,
+        val highThreshold: Float,
+        val lowThreshold: Float,
         val envelopeMin: Float,
         val envelopeMax: Float,
         val contrast: Float,
@@ -56,6 +70,8 @@ class AdaptiveThreshold(
                 timestampNs = timestampNs,
                 luma = luma,
                 threshold = luma,
+                highThreshold = luma,
+                lowThreshold = luma,
                 envelopeMin = envelopeMin,
                 envelopeMax = envelopeMax,
                 contrast = 0f,
@@ -92,28 +108,30 @@ class AdaptiveThreshold(
         }
 
         val contrast = envelopeMax - envelopeMin
-        val threshold = (envelopeMin + envelopeMax) * 0.5f
-        val hysteresis = contrast * hysteresisRatio
+        val highThreshold = envelopeMin + contrast * highThresholdFraction
+        val lowThreshold = envelopeMin + contrast * lowThresholdFraction
+        val threshold = (highThreshold + lowThreshold) * 0.5f
 
         val previousState = currentState
         val newState = if (contrast < minContrast) {
             false
         } else {
             when {
-                !previousState && luma >= threshold + hysteresis -> true
-                previousState && luma <= threshold - hysteresis -> false
+                !previousState && luma >= highThreshold -> true
+                previousState && luma <= lowThreshold -> false
                 else -> previousState
             }
         }
 
         val edgeDetected = newState != previousState
         val edgeTimestampNs = if (edgeDetected && dtNs > 0L) {
+            val crossingLevel = if (newState) highThreshold else lowThreshold
             interpolateCrossingTimestamp(
                 prevTs = lastTimestampNs,
                 currTs = timestampNs,
                 prevVal = lastLuma,
                 currVal = luma,
-                level = threshold
+                level = crossingLevel
             )
         } else {
             timestampNs
@@ -127,6 +145,8 @@ class AdaptiveThreshold(
             timestampNs = timestampNs,
             luma = luma,
             threshold = threshold,
+            highThreshold = highThreshold,
+            lowThreshold = lowThreshold,
             envelopeMin = envelopeMin,
             envelopeMax = envelopeMax,
             contrast = contrast,

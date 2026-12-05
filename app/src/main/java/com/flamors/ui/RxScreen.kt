@@ -197,10 +197,12 @@ fun RxScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = BrightRedText
                 )
+                val hsTag = if (tel.isHighSpeedSession) " HS" else ""
                 Text(
-                    text = "${"%.0f".format(tel.actualFps)}/${tel.targetFps} FPS",
+                    text = "${"%.1f".format(tel.actualFps)}/${tel.targetFps} FPS$hsTag",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (tel.actualFps >= 50f) CrimsonGlow else SoftRedText
+                    fontWeight = FontWeight.Bold,
+                    color = if (tel.actualFps >= 55f) DecodedAccent else if (tel.actualFps >= 45f) CrimsonGlow else AmberSignal
                 )
             }
 
@@ -423,6 +425,42 @@ fun RxScreen(
                         .background(PitchBlack)
                         .border(1.dp, Color(0xFF280A0A), RoundedCornerShape(6.dp))
                 )
+
+                // Compact RX debug telemetry line: actual FPS, detected bitDurationMs, last failure reason, raw bit count
+                val fpsLabel = "${"%.1f".format(rxState.cameraTelemetry.actualFps)}"
+                val bitMsLabel = rxState.detectedBitDurationMs?.let { "${"%.0f".format(it)}ms" }
+                    ?: "~${"%.0f".format(rxState.estimatedBitDurationMs)}ms"
+                val failLabel = rxState.lastFailureReason.name
+                val failColor = if (rxState.lastFailureReason == OpticalSignalDecoder.FailureReason.NONE) {
+                    DimRedText
+                } else {
+                    AmberSignal
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PitchBlack, RoundedCornerShape(4.dp))
+                        .border(1.dp, Color(0xFF240909), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "FPS:$fpsLabel · BIT:$bitMsLabel · BITS:${rxState.lastRawBitCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SoftRedText
+                    )
+                    Text(
+                        text = "ERR:$failLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (rxState.lastFailureReason != OpticalSignalDecoder.FailureReason.NONE) {
+                            FontWeight.Bold
+                        } else {
+                            FontWeight.Normal
+                        },
+                        color = failColor
+                    )
+                }
             }
         }
 

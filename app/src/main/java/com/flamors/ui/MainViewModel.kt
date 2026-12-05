@@ -75,6 +75,8 @@ data class RxUiState(
     val receivedMessages: List<ReceivedMessage> = emptyList(),
     val crcErrorCount: Int = 0,
     val manchesterErrorCount: Int = 0,
+    val lastFailureReason: OpticalSignalDecoder.FailureReason = OpticalSignalDecoder.FailureReason.NONE,
+    val lastRawBitCount: Int = 0,
     val errorMessage: String? = null
 )
 
@@ -221,7 +223,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rxStatus = RxStatus.IDLE,
                 frameProgress = 0f,
                 detectedBitDurationMs = null,
-                detectedBps = null
+                detectedBps = null,
+                lastFailureReason = OpticalSignalDecoder.FailureReason.NONE,
+                lastRawBitCount = 0
             )
         }
         cameraController.roiFraction = _rxState.value.roiFraction
@@ -264,7 +268,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 detectedBps = null,
                 waveform = emptyList(),
                 crcErrorCount = 0,
-                manchesterErrorCount = 0
+                manchesterErrorCount = 0,
+                lastFailureReason = OpticalSignalDecoder.FailureReason.NONE,
+                lastRawBitCount = 0
             )
         }
     }
@@ -394,7 +400,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     waveform = waveformSnapshot,
                     receivedMessages = updatedMessages,
                     crcErrorCount = current.crcErrorCount + crcErrorsDelta,
-                    manchesterErrorCount = current.manchesterErrorCount + manchesterErrorsDelta
+                    manchesterErrorCount = current.manchesterErrorCount + manchesterErrorsDelta,
+                    lastFailureReason = result.lastFailureReason,
+                    lastRawBitCount = result.lastRawBitCount
                 )
             }
         }

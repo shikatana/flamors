@@ -7,9 +7,11 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
@@ -19,13 +21,16 @@ import android.view.Surface
 import kotlin.math.abs
 
 /**
- * Camera2 optical receiver controller with mandatory Night-Mode Lock:
- *  - Opens a 60 FPS (fallback to 30 FPS) `YUV_420_888` stream.
- *  - Disables Auto-Exposure (`CONTROL_AE_MODE_OFF`) and locks ISO (`SENSOR_SENSITIVITY`)
- *    and exposure time (`SENSOR_EXPOSURE_TIME`) to their minimum supported values so the
- *    night background stays pitch black and only the distant flashlight stands out.
- *  - Scans the full frame to detect and dynamically track the brightest active light source
- *    (re-centering each frame to compensate for hand shake and holding across dark bits).
+ * Camera2 optical receiver controller with mandatory Night-Mode Lock and forced 60/120 FPS:
+ *  - Selects a low-resolution `YUV_420_888` `ImageReader` surface (640x480 or smallest >= 320x240)
+ *    whose sensor min frame duration supports 60/120 FPS to avoid bandwidth throttling.
+ *  - Queries `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` for `[120, 120]` / `[60, 60]` (highest fixed
+ *    FPS >= 60), explicitly sets `SENSOR_FRAME_DURATION` (e.g. `16_666_666L` ns for 60 FPS) when
+ *    `CONTROL_AE_MODE_OFF`, and caps `SENSOR_EXPOSURE_TIME` strictly below frame duration
+ *    (<= 5 ms at 60 FPS) so HAL readout overhead never drops the stream to 30 FPS.
+ *  - Falls back to `CameraConstrainedHighSpeedCaptureSession` on devices that only expose 60/120 FPS
+ *    in high-speed video mode, with automatic graceful fallback to a standard session if needed.
+ *  - Uses hardware `image.timestamp` (nanoseconds) for all FPS measurements and downstream decoding.
  */
 class NightVisionCameraController(
     context: Context,
@@ -33,6 +38,15 @@ class NightVisionCameraController(
     private val onTelemetryChanged: (CameraTelemetry) -> Unit,
     private val onError: (String) -> Unit
 ) {
+    companion object {
+        private const val FRAME_DURATION_60_FPS_NS = 16_666_666L
+        private const val FRAME_DURATION_120_FPS_NS = 8_333_333L
+        private const val MAX_MANUAL_EXPOSURE_60_FPS_NS = 5_000_000L
+        private const val MAX_MANUAL_EXPOSURE_120_FPS_NS = 4_000_000L
+        private const val SENSOR_60_FPS_MIN_DURATION_LIMIT_NS = 17_500_000L
+        private const val SENSOR_120_FPS_MIN_DURATION_LIMIT_NS = 9_000_000L
+    }
+
     data class CameraTelemetry(
         val isStreaming: Boolean = false,
         val targetFps: Int = 60,
@@ -41,11 +55,20 @@ class NightVisionCameraController(
         val resolutionHeight: Int = 0,
         val sensorOrientation: Int = 90,
         val manualSensorSupported: Boolean = false,
+        val isHighSpeedSession: Boolean = false,
         val lockedIso: Int = 0,
         val lockedExposureNs: Long = 0L,
         val minIso: Int = 0,
         val minExposureNs: Long = 0L,
         val exposureMultiplier: Int = 1
+    )
+
+    private data class StreamConfig(
+        val size: Size,
+        val fpsRange: Range<Int>,
+        val targetFps: Int,
+        val minFrameDurationNs: Long,
+        val highSpeed: Boolean
     )
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -64,6 +87,10 @@ class NightVisionCameraController(
     private var activeFpsRange: Range<Int> = Range(30, 30)
     private var activeTargetFps: Int = 30
     private var activeStreamSize: Size = Size(640, 480)
+    private var activeMinFrameDurationNs: Long = 0L
+    private var usingHighSpeedSession: Boolean = false
+    private var standardFallbackConfig: StreamConfig? = null
+
     private var manualSensorSupported: Boolean = false
     private var minIso: Int = 100
     private var maxIso: Int = 100
@@ -85,7 +112,7 @@ class NightVisionCameraController(
     // Accessed only on the camera handler thread
     private val brightSpotTracker = BrightSpotTracker()
 
-    // FPS meter state (accessed only on camera handler thread)
+    // Hardware-timestamp FPS meter state (accessed only on camera handler thread)
     private var fpsWindowStartNs: Long = 0L
     private var fpsFrameCount: Int = 0
     private var currentMeasuredFps: Float = 0f
@@ -118,6 +145,9 @@ class NightVisionCameraController(
             manualSensorSupported = capabilities.contains(
                 CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
             )
+            val highSpeedSupported = capabilities.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+            )
 
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             minIso = isoRange?.lower ?: 100
@@ -129,52 +159,31 @@ class NightVisionCameraController(
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(640, 480))
-            activeStreamSize = chooseOptimalYuvSize(yuvSizes)
-
             val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?: arrayOf(Range(30, 30))
-            val minFrameDurationNs = map?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, activeStreamSize) ?: 0L
-            val (chosenRange, chosenFps) = chooseFpsRange(fpsRanges, minFrameDurationNs)
-            activeFpsRange = chosenRange
-            activeTargetFps = chosenFps
 
-            surfaceTexture.setDefaultBufferSize(activeStreamSize.width, activeStreamSize.height)
-            previewSurface = Surface(surfaceTexture)
-
-            val reader = ImageReader.newInstance(
-                activeStreamSize.width,
-                activeStreamSize.height,
-                ImageFormat.YUV_420_888,
-                4
+            val standardSize = chooseOptimalYuvSize(yuvSizes, map)
+            val standardMinDur = getEffectiveMinFrameDurationNs(map, standardSize)
+            val (stdRange, stdFps) = chooseFpsRange(fpsRanges, standardMinDur)
+            val stdConfig = StreamConfig(
+                size = standardSize,
+                fpsRange = stdRange,
+                targetFps = stdFps,
+                minFrameDurationNs = standardMinDur,
+                highSpeed = false
             )
-            reader.setOnImageAvailableListener({ r ->
-                val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    if (isStopped) return@setOnImageAvailableListener
-                    val yPlane = image.planes[0]
-                    val timestampNs = image.timestamp
-                    updateMeasuredFps(timestampNs)
+            standardFallbackConfig = stdConfig
 
-                    if (resetTrackerRequested) {
-                        brightSpotTracker.reset()
-                        resetTrackerRequested = false
-                    }
+            // If standard CameraCaptureSession does not expose >= 60 FPS, try Constrained High-Speed
+            val chosenConfig = if (stdConfig.targetFps >= 60) {
+                stdConfig
+            } else if (highSpeedSupported && map != null) {
+                chooseHighSpeedConfig(map, yuvSizes) ?: stdConfig
+            } else {
+                stdConfig
+            }
 
-                    val measurement = brightSpotTracker.trackAndMeasure(
-                        yBuffer = yPlane.buffer,
-                        imageWidth = image.width,
-                        imageHeight = image.height,
-                        rowStride = yPlane.rowStride,
-                        pixelStride = yPlane.pixelStride,
-                        timestampNs = timestampNs,
-                        roiFraction = roiFraction
-                    )
-                    onLumaSample(timestampNs, measurement, currentMeasuredFps)
-                } finally {
-                    image.close()
-                }
-            }, handler)
-            imageReader = reader
+            applyStreamConfig(chosenConfig, surfaceTexture, handler)
 
             cameraManager.openCamera(
                 cameraId,
@@ -214,9 +223,68 @@ class NightVisionCameraController(
         }
     }
 
+    private fun applyStreamConfig(
+        config: StreamConfig,
+        surfaceTexture: SurfaceTexture,
+        handler: Handler
+    ) {
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+
+        activeStreamSize = config.size
+        activeFpsRange = config.fpsRange
+        activeTargetFps = config.targetFps
+        activeMinFrameDurationNs = config.minFrameDurationNs
+        usingHighSpeedSession = config.highSpeed
+
+        surfaceTexture.setDefaultBufferSize(activeStreamSize.width, activeStreamSize.height)
+        previewSurface = Surface(surfaceTexture)
+
+        val reader = ImageReader.newInstance(
+            activeStreamSize.width,
+            activeStreamSize.height,
+            ImageFormat.YUV_420_888,
+            4
+        )
+        reader.setOnImageAvailableListener({ r ->
+            val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                if (isStopped) return@setOnImageAvailableListener
+                val yPlane = image.planes[0]
+                val timestampNs = image.timestamp
+                updateMeasuredFps(timestampNs)
+
+                if (resetTrackerRequested) {
+                    brightSpotTracker.reset()
+                    resetTrackerRequested = false
+                }
+
+                val measurement = brightSpotTracker.trackAndMeasure(
+                    yBuffer = yPlane.buffer,
+                    imageWidth = image.width,
+                    imageHeight = image.height,
+                    rowStride = yPlane.rowStride,
+                    pixelStride = yPlane.pixelStride,
+                    timestampNs = timestampNs,
+                    roiFraction = roiFraction
+                )
+                onLumaSample(timestampNs, measurement, currentMeasuredFps)
+            } finally {
+                image.close()
+            }
+        }, handler)
+        imageReader = reader
+    }
+
     /**
      * Adjusts the manual exposure multiplier relative to `minExposureNs` (`1` = strict minimum).
-     * Exposure is always capped below the frame period so 60/30 FPS cadence is never slowed down.
+     * Exposure is always capped strictly below the frame period so 60/120 FPS cadence never drops.
      */
     fun setExposureMultiplier(multiplier: Int) {
         exposureMultiplier = multiplier.coerceIn(1, 64)
@@ -274,6 +342,8 @@ class NightVisionCameraController(
         fpsWindowStartNs = 0L
         fpsFrameCount = 0
         currentMeasuredFps = 0f
+        usingHighSpeedSession = false
+        standardFallbackConfig = null
 
         onTelemetryChanged(CameraTelemetry(isStreaming = false))
     }
@@ -283,6 +353,37 @@ class NightVisionCameraController(
         val readerSurface = imageReader?.surface ?: return
         val preview = previewSurface ?: return
         val handler = backgroundHandler ?: return
+
+        if (usingHighSpeedSession) {
+            try {
+                camera.createConstrainedHighSpeedCaptureSession(
+                    listOf(preview, readerSurface),
+                    object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(session: CameraCaptureSession) {
+                            if (isStopped) {
+                                session.close()
+                                return
+                            }
+                            captureSession = session
+                            applyRepeatingNightLockRequest()
+                        }
+
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            if (!isStopped) {
+                                fallbackToStandardSession(camera)
+                            }
+                        }
+                    },
+                    handler
+                )
+                return
+            } catch (_: Exception) {
+                if (!isStopped) {
+                    fallbackToStandardSession(camera)
+                }
+                return
+            }
+        }
 
         try {
             camera.createCaptureSession(
@@ -308,6 +409,17 @@ class NightVisionCameraController(
         }
     }
 
+    private fun fallbackToStandardSession(camera: CameraDevice) {
+        val fallback = standardFallbackConfig ?: run {
+            onError("High-speed Camera2 session failed and no fallback config available.")
+            return
+        }
+        val surfaceTexture = activeSurfaceTexture ?: return
+        val handler = backgroundHandler ?: return
+        applyStreamConfig(fallback, surfaceTexture, handler)
+        createCaptureSession(camera)
+    }
+
     private fun applyRepeatingNightLockRequest() {
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
@@ -321,7 +433,7 @@ class NightVisionCameraController(
             builder.addTarget(preview)
             builder.addTarget(readerSurface)
 
-            val frameDurationNs = 1_000_000_000L / activeTargetFps.toLong()
+            val targetFrameDurationNs = computeFrameDurationNs(activeTargetFps, activeMinFrameDurationNs)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeFpsRange)
             builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
 
@@ -332,7 +444,22 @@ class NightVisionCameraController(
                 builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0.0f)
             }
 
-            // Disable optical/video stabilization & noise reduction latency where possible
+            // Disable stabilization, face detection, and post-processing that can throttle 60/120 FPS
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+            val oisModes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            if (oisModes != null && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+            builder.set(
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+                CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF
+            )
             builder.set(
                 CaptureRequest.NOISE_REDUCTION_MODE,
                 CaptureRequest.NOISE_REDUCTION_MODE_FAST
@@ -343,21 +470,28 @@ class NightVisionCameraController(
             var appliedExposureNs = minExposureNs
 
             if (manualSensorSupported) {
-                // Night-Mode Lock: disable auto-exposure and pin ISO & exposure time to minimums
+                // Night-Mode Lock: disable auto-exposure and pin ISO, exposure, and frame duration
                 builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
 
-                // Cap exposure time below 80% of frame duration so FPS never drops
-                val maxAllowedForFps = (frameDurationNs * 4L) / 5L
+                // Keep SENSOR_EXPOSURE_TIME strictly below frame duration (<= 5ms at 60 FPS, <= 4ms at 120 FPS)
+                val exposureCapForFps = when {
+                    activeTargetFps >= 120 -> minOf(MAX_MANUAL_EXPOSURE_120_FPS_NS, targetFrameDurationNs - 1_500_000L)
+                    activeTargetFps >= 60 -> minOf(MAX_MANUAL_EXPOSURE_60_FPS_NS, targetFrameDurationNs - 2_000_000L)
+                    else -> minOf(10_000_000L, targetFrameDurationNs - 3_000_000L)
+                }.coerceAtLeast(minExposureNs.coerceAtMost(targetFrameDurationNs - 500_000L))
+
+                val safeUpperExposure = minOf(maxExposureNs, exposureCapForFps)
+                    .coerceAtLeast(minExposureNs)
                 val desiredExposure = (minExposureNs * exposureMultiplier.toLong())
-                    .coerceIn(minExposureNs, minOf(maxExposureNs, maxAllowedForFps))
+                    .coerceIn(minExposureNs, safeUpperExposure)
 
                 appliedIso = minIso
                 appliedExposureNs = desiredExposure
 
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, appliedIso)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExposureNs)
-                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+                builder.set(CaptureRequest.SENSOR_FRAME_DURATION, targetFrameDurationNs)
             } else {
                 // Graceful fallback on devices without MANUAL_SENSOR capability
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -367,7 +501,12 @@ class NightVisionCameraController(
                 }
             }
 
-            session.setRepeatingRequest(builder.build(), null, handler)
+            if (session is CameraConstrainedHighSpeedCaptureSession) {
+                val requestList = session.createHighSpeedRequestList(builder.build())
+                session.setRepeatingBurst(requestList, null, handler)
+            } else {
+                session.setRepeatingRequest(builder.build(), null, handler)
+            }
 
             val sensorOrientation = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             onTelemetryChanged(
@@ -379,6 +518,7 @@ class NightVisionCameraController(
                     resolutionHeight = activeStreamSize.height,
                     sensorOrientation = sensorOrientation,
                     manualSensorSupported = manualSensorSupported,
+                    isHighSpeedSession = session is CameraConstrainedHighSpeedCaptureSession,
                     lockedIso = appliedIso,
                     lockedExposureNs = appliedExposureNs,
                     minIso = minIso,
@@ -391,15 +531,29 @@ class NightVisionCameraController(
         }
     }
 
+    private fun computeFrameDurationNs(targetFps: Int, minFrameDurationNs: Long): Long {
+        val nominalNs = when {
+            targetFps >= 120 -> FRAME_DURATION_120_FPS_NS
+            targetFps >= 60 -> FRAME_DURATION_60_FPS_NS
+            else -> 1_000_000_000L / targetFps.coerceAtLeast(15).toLong()
+        }
+        return if (minFrameDurationNs > nominalNs && minFrameDurationNs <= nominalNs + 1_500_000L) {
+            minFrameDurationNs
+        } else {
+            nominalNs
+        }
+    }
+
     private fun updateMeasuredFps(timestampNs: Long) {
-        if (fpsWindowStartNs == 0L) {
+        if (fpsWindowStartNs == 0L || timestampNs < fpsWindowStartNs) {
             fpsWindowStartNs = timestampNs
             fpsFrameCount = 0
             return
         }
         fpsFrameCount++
         val elapsedNs = timestampNs - fpsWindowStartNs
-        if (elapsedNs >= 500_000_000L) {
+        val minWindowNs = if (currentMeasuredFps <= 0f) 250_000_000L else 500_000_000L
+        if (elapsedNs >= minWindowNs) {
             currentMeasuredFps = (fpsFrameCount * 1_000_000_000f) / elapsedNs.toFloat()
             fpsWindowStartNs = timestampNs
             fpsFrameCount = 0
@@ -425,29 +579,67 @@ class NightVisionCameraController(
         }
     }
 
-    private fun chooseOptimalYuvSize(sizes: Array<Size>): Size {
-        // Prefer 640x480 (fast 60 FPS processing & low memory bandwidth)
-        val targetPixels = 640 * 480
-        val candidates = sizes.filter { it.width >= 320 && it.height >= 240 && it.width <= 1280 }
-        val pool = if (candidates.isNotEmpty()) candidates else sizes.toList()
-        return pool.minByOrNull { abs(it.width * it.height - targetPixels) } ?: Size(640, 480)
+    private fun getEffectiveMinFrameDurationNs(map: StreamConfigurationMap?, size: Size): Long {
+        if (map == null) return 0L
+        val yuvDur = try {
+            map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size)
+        } catch (_: Exception) {
+            0L
+        }
+        val previewDur = try {
+            map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+        } catch (_: Exception) {
+            0L
+        }
+        return maxOf(yuvDur, previewDur)
+    }
+
+    private fun chooseOptimalYuvSize(sizes: Array<Size>, map: StreamConfigurationMap?): Size {
+        // Low-resolution YUV_420_888 (>= 320x240) to avoid ISP/memory bandwidth throttling
+        val validSizes = sizes.filter { it.width >= 320 && it.height >= 240 && it.width <= 1280 }
+        val pool = if (validSizes.isNotEmpty()) validSizes else sizes.toList()
+
+        // Prefer sizes whose sensor min frame duration explicitly supports >= 60 FPS
+        val fast60Pool = pool.filter { size ->
+            val minDur = getEffectiveMinFrameDurationNs(map, size)
+            minDur == 0L || minDur <= SENSOR_60_FPS_MIN_DURATION_LIMIT_NS
+        }
+        val preferredPool = if (fast60Pool.isNotEmpty()) fast60Pool else pool
+
+        // Exact 640x480 is ideal; otherwise prefer smallest supported >= 320x240 (up to 640x480)
+        preferredPool.firstOrNull { it.width == 640 && it.height == 480 }?.let { return it }
+        val lowResPool = preferredPool.filter { it.width * it.height <= 640 * 480 }
+        if (lowResPool.isNotEmpty()) {
+            return lowResPool.minByOrNull { abs(it.width * it.height - 640 * 480) } ?: lowResPool.first()
+        }
+        return preferredPool.minByOrNull { it.width * it.height } ?: Size(640, 480)
     }
 
     private fun chooseFpsRange(
         ranges: Array<Range<Int>>,
         minFrameDurationNs: Long
     ): Pair<Range<Int>, Int> {
-        val supports60HzSensor = minFrameDurationNs == 0L || minFrameDurationNs <= 17_500_000L
+        val supports120HzSensor = minFrameDurationNs == 0L || minFrameDurationNs <= SENSOR_120_FPS_MIN_DURATION_LIMIT_NS
+        val supports60HzSensor = minFrameDurationNs == 0L || minFrameDurationNs <= SENSOR_60_FPS_MIN_DURATION_LIMIT_NS
+
+        if (supports120HzSensor) {
+            // Highest fixed FPS >= 120 (e.g. [120, 120])
+            ranges.filter { it.lower == it.upper && it.lower >= 120 }
+                .maxByOrNull { it.upper }
+                ?.let { return it to it.upper }
+        }
 
         if (supports60HzSensor) {
-            // Prefer fixed [60, 60]
-            ranges.firstOrNull { it.lower >= 60 && it.upper >= 60 }?.let {
-                return it to 60
-            }
-            // Fallback to variable range peaking at 60 FPS (e.g. [30, 60])
+            // Highest fixed FPS >= 60 (e.g. [60, 60] or [90, 90])
+            ranges.filter { it.lower == it.upper && it.lower >= 60 }
+                .maxByOrNull { it.upper }
+                ?.let { return it to it.upper }
+
+            // Fallback to variable range peaking at >= 60 FPS (prefer highest lower bound)
             ranges.filter { it.upper >= 60 }
-                .maxByOrNull { it.lower }
-                ?.let { return it to 60 }
+                .sortedWith(compareByDescending<Range<Int>> { it.lower }.thenByDescending { it.upper })
+                .firstOrNull()
+                ?.let { return it to it.upper.coerceAtMost(120) }
         }
 
         // Fallback to fixed [30, 30]
@@ -460,6 +652,63 @@ class NightVisionCameraController(
             ?.let { return it to 30 }
 
         val best = ranges.maxByOrNull { it.upper } ?: Range(30, 30)
-        return best to best.upper.coerceIn(15, 60)
+        return best to best.upper.coerceIn(15, 120)
+    }
+
+    private fun chooseHighSpeedConfig(
+        map: StreamConfigurationMap,
+        yuvSizes: Array<Size>
+    ): StreamConfig? {
+        val hsSizes = try {
+            map.highSpeedVideoSizes
+        } catch (_: Exception) {
+            return null
+        } ?: return null
+
+        val yuvSet = yuvSizes.toHashSet()
+        // Pick smallest high-speed size >= 320x240 that is also supported by YUV_420_888
+        val candidates = hsSizes
+            .filter { it.width >= 320 && it.height >= 240 && it.width <= 1280 && it in yuvSet }
+            .sortedBy { it.width * it.height }
+
+        var bestConfig: StreamConfig? = null
+        for (size in candidates) {
+            val hsRanges = try {
+                map.getHighSpeedVideoFpsRangesFor(size)
+            } catch (_: Exception) {
+                continue
+            } ?: continue
+
+            val fixed120 = hsRanges.filter { it.lower == it.upper && it.lower >= 120 }
+                .maxByOrNull { it.upper }
+            val fixed60 = hsRanges.filter { it.lower == it.upper && it.lower >= 60 }
+                .maxByOrNull { it.upper }
+            val variableHigh = hsRanges.filter { it.upper >= 60 }
+                .sortedWith(compareByDescending<Range<Int>> { it.lower }.thenByDescending { it.upper })
+                .firstOrNull()
+
+            val chosenRange = fixed120 ?: fixed60 ?: variableHigh ?: continue
+            val targetFps = chosenRange.upper.coerceIn(60, 120)
+            val minDur = getEffectiveMinFrameDurationNs(map, size)
+            val candidate = StreamConfig(
+                size = size,
+                fpsRange = chosenRange,
+                targetFps = targetFps,
+                minFrameDurationNs = minDur,
+                highSpeed = true
+            )
+
+            if (bestConfig == null ||
+                (candidate.fpsRange.lower == candidate.fpsRange.upper && bestConfig.fpsRange.lower != bestConfig.fpsRange.upper) ||
+                candidate.targetFps > bestConfig.targetFps
+            ) {
+                bestConfig = candidate
+            }
+            // Prefer low-res fixed 120 or 60 FPS as soon as found
+            if (bestConfig.fpsRange.lower == bestConfig.fpsRange.upper && bestConfig.targetFps >= 60 && size.width <= 640) {
+                break
+            }
+        }
+        return bestConfig
     }
 }

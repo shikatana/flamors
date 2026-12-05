@@ -367,4 +367,162 @@ class OpticalSignalDecoderTest {
         assertEquals(message, decodedText)
         assertTrue("Expected detectedBps near 10.0, got $detectedBps", detectedBps != null && detectedBps!! in 9.0f..11.0f)
     }
+
+    @Test
+    fun decodesNoisyAsymmetricRiseFallAcross50_100_200msAt60Fps() {
+        // Simulates realistic phone LED turn-on vs. slower turn-off lag + exponential decay + noise
+        // sampled at strictly quantized 60 FPS hardware timestamps (16_666_666 ns).
+        val cases = listOf(
+            Triple(50, 4_000_000L, "FAST 50MS"),
+            Triple(100, 12_000_000L, "MID 100MS ASYM"),
+            Triple(200, 18_000_000L, "SLOW 200MS LINK")
+        )
+
+        val framePeriodNs = 16_666_666L
+        for ((bitMs, turnOffLagNs, message) in cases) {
+            val packet = PacketFramer.encodeMessage(message)
+            val decoder = OpticalSignalDecoder()
+            val random = Random(1000 + bitMs)
+            val halfBitNs = bitMs * 500_000L
+            val startTimeNs = 2_000_000_000L
+            val txStartNs = startTimeNs + 350_000_000L
+            val txEndNs = txStartNs + packet.manchesterHalfBits.size * halfBitNs
+            val simEndNs = txEndNs + 500_000_000L
+
+            // Asymmetric analog LED envelope: fast rise (tau ~2.5 ms), slower fall-off (tau ~5.5 ms)
+            val riseAlpha = 1f - kotlin.math.exp((-16.666 / 2.5)).toFloat()
+            val fallAlpha = 1f - kotlin.math.exp((-16.666 / 5.5)).toFloat()
+            var ledBrightness = 0f
+
+            val events = mutableListOf<OpticalSignalDecoder.Event>()
+            var lastResult: OpticalSignalDecoder.ProcessResult? = null
+            var t = startTimeNs
+            while (t <= simEndNs) {
+                fun idealTorchAt(ns: Long): Boolean {
+                    if (ns !in txStartNs until txEndNs) return false
+                    val idx = ((ns - txStartNs) / halfBitNs).toInt().coerceIn(0, packet.manchesterHalfBits.lastIndex)
+                    return packet.manchesterHalfBits[idx]
+                }
+
+                // Asymmetric driver lag: turns ON immediately, turns OFF delayed by turnOffLagNs
+                val targetOn = idealTorchAt(t) || idealTorchAt(t - turnOffLagNs)
+                val targetVal = if (targetOn) 1f else 0f
+                val alpha = if (targetVal > ledBrightness) riseAlpha else fallAlpha
+                ledBrightness += (targetVal - ledBrightness) * alpha
+
+                val noise = (random.nextFloat() * 2f - 1f) * 4.5f
+                val luma = (8f + ledBrightness * 175f + noise).coerceIn(0f, 255f)
+                val res = decoder.processSample(t, luma)
+                events.addAll(res.events)
+                lastResult = res
+                t += framePeriodNs
+            }
+
+            val received = events.filterIsInstance<OpticalSignalDecoder.Event.PacketReceived>()
+            assertEquals("Expected decoded packet at ${bitMs}ms with asymmetric LED", 1, received.size)
+            assertEquals(message, received.first().message)
+            assertEquals(
+                "Detected bit duration mismatch at ${bitMs}ms",
+                bitMs.toFloat(),
+                received.first().detectedBitDurationMs,
+                bitMs * 0.15f
+            )
+            assertEquals(OpticalSignalDecoder.FailureReason.NONE, lastResult?.lastFailureReason)
+            assertTrue("Expected positive raw bit count", (lastResult?.lastRawBitCount ?: 0) >= 16)
+        }
+    }
+
+    @Test
+    fun schmittTriggerSuppressesChatterOnSlowNoisyLedFallOff() {
+        val threshold = AdaptiveThreshold(
+            minContrast = 8f,
+            decayTauMs = 1800f,
+            highThresholdFraction = 0.60f,
+            lowThresholdFraction = 0.40f
+        )
+        val dtNs = 16_666_666L
+        var t = 1_000_000_000L
+
+        // Establish 10..210 peak-to-peak range (highThreshold ~130, lowThreshold ~90)
+        threshold.process(t, 10f); t += dtNs
+        val rising = threshold.process(t, 210f); t += dtNs
+        assertTrue("Expected rising edge above 60% highThreshold", rising.edgeDetected && rising.digitalState)
+        assertTrue(rising.highThreshold > rising.lowThreshold)
+
+        // Slow noisy fall-off hovering inside the 40%..60% hysteresis band (95..125): must NOT chatter
+        val noisyBandSamples = floatArrayOf(125f, 112f, 120f, 104f, 116f, 98f, 109f, 96f)
+        for (luma in noisyBandSamples) {
+            val s = threshold.process(t, luma)
+            t += dtNs
+            assertTrue("Expected state to remain HIGH inside hysteresis band", s.digitalState)
+            assertTrue("Expected no false edge inside hysteresis band", !s.edgeDetected)
+        }
+
+        // Cross below 40% lowThreshold -> single clean falling edge
+        val falling = threshold.process(t, 60f)
+        assertTrue("Expected single falling edge below 40% lowThreshold", falling.edgeDetected && !falling.digitalState)
+    }
+
+    @Test
+    fun reportsFailureReasonsAndRawBitCountTelemetry() {
+        val framePeriodNs = 16_666_666L
+
+        // 1. CRC_FAIL on corrupted payload bit
+        val crcDecoder = OpticalSignalDecoder()
+        val packet = PacketFramer.encodeMessage("TELEM")
+        val corrupted = packet.rawFrameBytes.copyOf()
+        corrupted[3] = (corrupted[3].toInt() xor 0x08).toByte()
+        simulatePacket(
+            ManchesterCodec.encodeBytes(corrupted),
+            SimConfig(bitDurationMs = 100, fps = 60.0),
+            decoder = crcDecoder
+        )
+        assertEquals(OpticalSignalDecoder.FailureReason.CRC_FAIL, crcDecoder.getLastFailureReason())
+        assertEquals((1 + 5 + 1) * 8, crcDecoder.getLastRawBitCount())
+
+        // 2. NO_PREAMBLE on short irregular non-preamble burst (varying cycle periods then idle)
+        val noPreDecoder = OpticalSignalDecoder()
+        var t = 1_000_000_000L
+        repeat(2) {
+            noPreDecoder.processSample(t, 5f)
+            t += framePeriodNs
+        }
+        val chaoticFramesPerPulse = intArrayOf(2, 2, 20, 2, 2, 2)
+        for (pulse in chaoticFramesPerPulse.indices) {
+            val luma = if (pulse % 2 == 0) 190f else 5f
+            repeat(chaoticFramesPerPulse[pulse]) {
+                noPreDecoder.processSample(t, luma)
+                t += framePeriodNs
+            }
+        }
+        repeat(55) {
+            noPreDecoder.processSample(t, 5f)
+            t += framePeriodNs
+        }
+        assertEquals(OpticalSignalDecoder.FailureReason.NO_PREAMBLE, noPreDecoder.getLastFailureReason())
+        assertTrue(noPreDecoder.getLastRawBitCount() >= 4)
+
+        // 3. SFD_FAIL on valid 0xAA preamble followed by wrong SFD (0x00)
+        val sfdDecoder = OpticalSignalDecoder()
+        val badSfdHalfBits = ManchesterCodec.encodeBytes(
+            byteArrayOf(PacketFramer.PREAMBLE_BYTE, 0x00, 0x01, 0x41, 0x00)
+        )
+        simulatePacket(
+            badSfdHalfBits,
+            SimConfig(bitDurationMs = 100, fps = 60.0, trailingDarkMs = 800L),
+            decoder = sfdDecoder
+        )
+        assertEquals(OpticalSignalDecoder.FailureReason.SFD_FAIL, sfdDecoder.getLastFailureReason())
+        assertTrue(sfdDecoder.getLastRawBitCount() >= 18)
+
+        // 4. LENGTH_ERR when signal drops out mid-length byte right after SFD lock
+        val lenErrDecoder = OpticalSignalDecoder()
+        val truncatedHalfBits = packet.manchesterHalfBits.copyOfRange(0, 36) // Preamble(16) + SFD(16) + 2 bits of LENGTH
+        simulatePacket(
+            truncatedHalfBits,
+            SimConfig(bitDurationMs = 100, fps = 60.0, trailingDarkMs = 800L),
+            decoder = lenErrDecoder
+        )
+        assertEquals(OpticalSignalDecoder.FailureReason.LENGTH_ERR, lenErrDecoder.getLastFailureReason())
+    }
 }
