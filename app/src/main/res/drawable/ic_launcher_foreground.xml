@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Reticle ring -->
+    <path
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z"
+        android:strokeWidth="3.5"
+        android:strokeColor="#D32F2F"
+        android:fillColor="#00000000" />
+    <!-- Crosshair lines -->
+    <path
+        android:pathData="M54,14 L54,32 M54,76 L54,94 M14,54 L32,54 M76,54 L94,54"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FF1744"
+        android:strokeLineCap="round" />
+    <!-- Optical beacon core -->
+    <path
+        android:pathData="M54,46 A8,8 0 1,0 54,62 A8,8 0 1,0 54,46 Z"
+        android:fillColor="#FF1744" />
+</vector>
