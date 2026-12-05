@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -34,6 +35,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -46,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.flamors.protocol.OpticalSignalDecoder
 import com.flamors.protocol.PacketFramer
 import com.flamors.tx.FlashlightTransmitter
+import com.flamors.tx.TxLoopEngine
 import com.flamors.ui.theme.AmberSignal
 import com.flamors.ui.theme.BrightRedText
 import com.flamors.ui.theme.CrimsonGlow
@@ -63,10 +67,12 @@ import kotlin.math.roundToInt
 fun TxScreen(
     messageInput: String,
     bitDurationMs: Int,
+    repeatLoop: Boolean,
     txState: FlashlightTransmitter.TxState,
     sentHistory: List<SentMessage>,
     onMessageChange: (String) -> Unit,
     onBitDurationChange: (Int) -> Unit,
+    onRepeatLoopChange: (Boolean) -> Unit,
     onTransmit: () -> Unit,
     onAbort: () -> Unit,
     modifier: Modifier = Modifier
@@ -127,18 +133,42 @@ fun TxScreen(
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "OPTICAL TX · ${txState.currentPhase}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (txState.isTransmitting) CrimsonGlow else SoftRedText
+                                )
+                                if (txState.isTransmitting && txState.isLooping) {
+                                    Text(
+                                        text = "LOOP #${txState.currentCycle}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = AmberSignal,
+                                        modifier = Modifier
+                                            .background(ObsidianSurfaceElevated, RoundedCornerShape(4.dp))
+                                            .border(1.dp, AmberSignal.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                             Text(
-                                text = "OPTICAL TX · ${txState.currentPhase}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = if (txState.isTransmitting) CrimsonGlow else SoftRedText
-                            )
-                            Text(
-                                text = if (txState.isTransmitting) {
-                                    "CHIP ${txState.currentHalfBit}/${txState.totalHalfBits} · JITTER ±${txState.maxJitterUs}µs"
-                                } else if (!txState.hasFlashHardware) {
-                                    "NO TORCH HARDWARE DETECTED"
-                                } else {
-                                    "TORCH STANDBY · MANCHESTER G.E. THOMAS"
+                                text = when {
+                                    txState.isTransmitting && txState.isLooping && txState.currentPhase == "PAUSE" ->
+                                        "INTER-FRAME PAUSE (${TxLoopEngine.DEFAULT_INTER_FRAME_PAUSE_MS}ms) · SENT ${txState.completedCycles}"
+                                    txState.isTransmitting && txState.isLooping ->
+                                        "SENT ${txState.completedCycles} · CHIP ${txState.currentHalfBit}/${txState.totalHalfBits} · ±${txState.maxJitterUs}µs"
+                                    txState.isTransmitting ->
+                                        "CHIP ${txState.currentHalfBit}/${txState.totalHalfBits} · JITTER ±${txState.maxJitterUs}µs"
+                                    !txState.hasFlashHardware ->
+                                        "NO TORCH HARDWARE DETECTED"
+                                    txState.completedCycles > 1 ->
+                                        "LOOP STOPPED · ${txState.completedCycles} CYCLES SENT"
+                                    else ->
+                                        "TORCH STANDBY · MANCHESTER G.E. THOMAS"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = DimRedText
@@ -306,6 +336,61 @@ fun TxScreen(
                     Text("100ms (10 bps)", style = MaterialTheme.typography.labelSmall, color = DimRedText)
                     Text("250ms (4 bps)", style = MaterialTheme.typography.labelSmall, color = DimRedText)
                 }
+
+                // Continuous Repeat / Loop Toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .background(PitchBlack, RoundedCornerShape(8.dp))
+                        .border(
+                            width = 1.dp,
+                            color = if (repeatLoop) CrimsonGlow.copy(alpha = 0.7f) else Color(0xFF280A0A),
+                            shape = RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Repeat,
+                            contentDescription = "Repeat loop",
+                            tint = if (repeatLoop) CrimsonGlow else DimRedText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "REPEAT / LOOP",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (repeatLoop) BrightRedText else SoftRedText
+                            )
+                            Text(
+                                text = "Continuous beacon · ${TxLoopEngine.DEFAULT_INTER_FRAME_PAUSE_MS}ms dark pause",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DimRedText
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = repeatLoop,
+                        onCheckedChange = onRepeatLoopChange,
+                        enabled = !txState.isTransmitting,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = BrightRedText,
+                            checkedTrackColor = DeepCrimson,
+                            checkedBorderColor = CrimsonGlow,
+                            uncheckedThumbColor = DimRedText,
+                            uncheckedTrackColor = ObsidianSurfaceElevated,
+                            uncheckedBorderColor = TacticalBorder
+                        )
+                    )
+                }
             }
         }
 
@@ -367,13 +452,26 @@ fun TxScreen(
             border = BorderStroke(1.dp, if (txState.isTransmitting) AmberSignal else CrimsonGlow)
         ) {
             Icon(
-                imageVector = if (txState.isTransmitting) Icons.Default.Stop else Icons.AutoMirrored.Filled.Send,
+                imageVector = when {
+                    txState.isTransmitting -> Icons.Default.Stop
+                    repeatLoop -> Icons.Default.Repeat
+                    else -> Icons.AutoMirrored.Filled.Send
+                },
                 contentDescription = null,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = if (txState.isTransmitting) "ABORT TRANSMISSION" else "TRANSMIT FLASHLIGHT SIGNAL",
+                text = when {
+                    txState.isTransmitting && txState.isLooping ->
+                        "STOP LOOP (${txState.completedCycles} SENT)"
+                    txState.isTransmitting ->
+                        "ABORT TRANSMISSION"
+                    repeatLoop ->
+                        "START LOOP TRANSMISSION"
+                    else ->
+                        "TRANSMIT FLASHLIGHT SIGNAL"
+                },
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold
             )
@@ -414,7 +512,16 @@ fun TxScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "${item.timeLabel} · ${item.bitDurationMs}ms",
+                                text = buildString {
+                                    append(item.timeLabel)
+                                    append(" · ")
+                                    append(item.bitDurationMs)
+                                    append("ms")
+                                    if (item.cycleCount > 1) {
+                                        append(" · ×")
+                                        append(item.cycleCount)
+                                    }
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = DimRedText
                             )

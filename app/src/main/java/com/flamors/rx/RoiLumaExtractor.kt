@@ -46,6 +46,66 @@ object RoiLumaExtractor {
 
         val startX = ((imageWidth - roiSize) / 2).coerceAtLeast(0)
         val startY = ((imageHeight - roiSize) / 2).coerceAtLeast(0)
+        return measureRect(
+            yBuffer = yBuffer,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            startX = startX,
+            startY = startY,
+            roiSize = roiSize
+        )
+    }
+
+    /**
+     * Computes average Y-channel luminance inside a square ROI centered at ([centerX], [centerY]),
+     * clamped to stay within the image bounds.
+     */
+    fun measureWindow(
+        yBuffer: ByteBuffer,
+        imageWidth: Int,
+        imageHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        centerX: Float,
+        centerY: Float,
+        roiFraction: Float = 0.10f
+    ): RoiMeasurement {
+        if (imageWidth <= 0 || imageHeight <= 0) {
+            return RoiMeasurement(0f, 0, 0, 0, 0)
+        }
+
+        val clampedFraction = roiFraction.coerceIn(0.03f, 0.50f)
+        val roiSize = (min(imageWidth, imageHeight) * clampedFraction).roundToInt().coerceAtLeast(4)
+
+        val maxStartX = (imageWidth - roiSize).coerceAtLeast(0)
+        val maxStartY = (imageHeight - roiSize).coerceAtLeast(0)
+        val startX = (centerX - roiSize / 2f).roundToInt().coerceIn(0, maxStartX)
+        val startY = (centerY - roiSize / 2f).roundToInt().coerceIn(0, maxStartY)
+
+        return measureRect(
+            yBuffer = yBuffer,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            startX = startX,
+            startY = startY,
+            roiSize = roiSize
+        )
+    }
+
+    private fun measureRect(
+        yBuffer: ByteBuffer,
+        imageWidth: Int,
+        imageHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        startX: Int,
+        startY: Int,
+        roiSize: Int
+    ): RoiMeasurement {
         val endX = (startX + roiSize).coerceAtMost(imageWidth)
         val endY = (startY + roiSize).coerceAtMost(imageHeight)
 

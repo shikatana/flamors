@@ -11,11 +11,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 
 /**
- * High-precision optical transmitter using [CameraManager.setTorchMode] and a
- * drift-free [System.nanoTime] deadline scheduler.
+ * High-precision optical transmitter using [CameraManager.setTorchMode] and [TxLoopEngine]
+ * with a drift-free [System.nanoTime] deadline scheduler.
  */
 class FlashlightTransmitter(context: Context) {
 
@@ -29,6 +28,9 @@ class FlashlightTransmitter(context: Context) {
         val bitDurationMs: Int = OpticalSignalDecoder.DEFAULT_BIT_DURATION_MS,
         val maxJitterUs: Long = 0L,
         val hasFlashHardware: Boolean = false,
+        val isLooping: Boolean = false,
+        val currentCycle: Int = 0,
+        val completedCycles: Int = 0,
         val lastError: String? = null
     )
 
@@ -49,19 +51,25 @@ class FlashlightTransmitter(context: Context) {
      *
      * @param message UTF-8 text message (max 255 UTF-8 bytes)
      * @param bitDurationMs duration of one logical bit in ms (50..250 ms; each Manchester half-bit is bitDurationMs / 2)
+     * @param repeatLoop when true, continuously re-transmits the frame separated by [interFramePauseMs] dark pauses until [stop] is called
+     * @param interFramePauseMs dark pause duration between repeated cycles (default 500 ms)
+     * @param onComplete invoked when transmission finishes or stops with `(succeeded, completedCycles)`
      */
     fun transmit(
         message: String,
         bitDurationMs: Int = OpticalSignalDecoder.DEFAULT_BIT_DURATION_MS,
-        onComplete: ((Boolean) -> Unit)? = null
+        repeatLoop: Boolean = false,
+        interFramePauseMs: Long = TxLoopEngine.DEFAULT_INTER_FRAME_PAUSE_MS,
+        onComplete: ((Boolean, Int) -> Unit)? = null
     ) {
         val cameraId = torchCameraId
         if (cameraId == null) {
             _state.value = _state.value.copy(
                 isTransmitting = false,
+                isLooping = false,
                 lastError = "No flashlight hardware available on this device."
             )
-            onComplete?.invoke(false)
+            onComplete?.invoke(false, 0)
             return
         }
 
@@ -75,131 +83,49 @@ class FlashlightTransmitter(context: Context) {
         } catch (e: IllegalArgumentException) {
             _state.value = _state.value.copy(
                 isTransmitting = false,
+                isLooping = false,
                 lastError = e.message ?: "Invalid message"
             )
-            onComplete?.invoke(false)
+            onComplete?.invoke(false, 0)
             return
         }
 
         stop()
         cancelRequested.set(false)
 
-        val halfBits = packet.manchesterHalfBits
-        val halfBitDurationNs = clampedBitMs.toLong() * 500_000L
-        val payloadEndHalfBit = (3 + packet.payloadBytes.size) * 16
+        val backend = object : TxLoopEngine.TorchBackend {
+            override fun setTorch(enabled: Boolean) {
+                try {
+                    cameraManager.setTorchMode(cameraId, enabled)
+                } catch (e: CameraAccessException) {
+                    throw IllegalStateException("Flashlight access error: ${e.message ?: e.reason}", e)
+                } catch (e: SecurityException) {
+                    throw IllegalStateException("Camera/Torch permission denied.", e)
+                }
+            }
+        }
+
+        val clock = object : TxLoopEngine.TxClock {
+            override fun nanoTime(): Long = System.nanoTime()
+
+            override fun waitUntilNanoTime(targetNs: Long, isCancelled: () -> Boolean) {
+                this@FlashlightTransmitter.waitUntilNanoTime(targetNs, isCancelled)
+            }
+        }
+
+        val engine = TxLoopEngine(torchBackend = backend, clock = clock)
 
         val thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-            var currentTorch = false
-            var maxJitterNs = 0L
-            var completedSuccessfully = false
-
-            try {
-                _state.value = TxState(
-                    isTransmitting = true,
-                    torchOn = false,
-                    progress = 0f,
-                    currentHalfBit = 0,
-                    totalHalfBits = halfBits.size,
-                    currentPhase = "SYNCING",
-                    bitDurationMs = clampedBitMs,
-                    maxJitterUs = 0L,
-                    hasFlashHardware = true,
-                    lastError = null
-                )
-
-                // Ensure clean dark baseline before starting transmission
-                setTorchSafe(cameraId, false)
-                currentTorch = false
-                Thread.sleep(60L)
-
-                // Absolute nanosecond schedule prevents cumulative drift across IPC calls
-                val startNs = System.nanoTime()
-
-                for (i in halfBits.indices) {
-                    if (cancelRequested.get()) break
-
-                    val targetNs = startNs + i.toLong() * halfBitDurationNs
-                    waitUntilNanoTime(targetNs)
-                    if (cancelRequested.get()) break
-
-                    val actualNs = System.nanoTime()
-                    val jitterNs = abs(actualNs - targetNs)
-                    if (i > 0 && jitterNs > maxJitterNs) {
-                        maxJitterNs = jitterNs
-                    }
-
-                    val desiredTorch = halfBits[i]
-                    if (desiredTorch != currentTorch) {
-                        cameraManager.setTorchMode(cameraId, desiredTorch)
-                        currentTorch = desiredTorch
-                    }
-
-                    val phase = when {
-                        i < 16 -> "PREAMBLE"
-                        i < 32 -> "SFD"
-                        i < 48 -> "LENGTH"
-                        i < payloadEndHalfBit -> "PAYLOAD"
-                        else -> "CRC-8"
-                    }
-
-                    _state.value = TxState(
-                        isTransmitting = true,
-                        torchOn = currentTorch,
-                        progress = (i + 1).toFloat() / halfBits.size.toFloat(),
-                        currentHalfBit = i + 1,
-                        totalHalfBits = halfBits.size,
-                        currentPhase = phase,
-                        bitDurationMs = clampedBitMs,
-                        maxJitterUs = maxJitterNs / 1_000L,
-                        hasFlashHardware = true,
-                        lastError = null
-                    )
-                }
-
-                // Hold the final half-bit for its full duration before turning torch OFF
-                if (!cancelRequested.get()) {
-                    val endNs = startNs + halfBits.size.toLong() * halfBitDurationNs
-                    waitUntilNanoTime(endNs)
-                    completedSuccessfully = !cancelRequested.get()
-                }
-            } catch (e: CameraAccessException) {
-                _state.value = _state.value.copy(
-                    isTransmitting = false,
-                    torchOn = false,
-                    currentPhase = "ERROR",
-                    lastError = "Flashlight access error: ${e.message ?: e.reason}"
-                )
-            } catch (e: SecurityException) {
-                _state.value = _state.value.copy(
-                    isTransmitting = false,
-                    torchOn = false,
-                    currentPhase = "ERROR",
-                    lastError = "Camera/Torch permission denied."
-                )
-            } catch (e: Exception) {
-                _state.value = _state.value.copy(
-                    isTransmitting = false,
-                    torchOn = false,
-                    currentPhase = "ERROR",
-                    lastError = e.message ?: "Transmission failed"
-                )
-            } finally {
-                setTorchSafe(cameraId, false)
-                val finalError = _state.value.lastError
-                _state.value = _state.value.copy(
-                    isTransmitting = false,
-                    torchOn = false,
-                    progress = if (completedSuccessfully) 1f else 0f,
-                    currentPhase = when {
-                        finalError != null -> "ERROR"
-                        completedSuccessfully -> "TRANSMITTED"
-                        else -> "ABORTED"
-                    },
-                    maxJitterUs = maxJitterNs / 1_000L
-                )
-                onComplete?.invoke(completedSuccessfully)
-            }
+            val result = engine.execute(
+                packet = packet,
+                bitDurationMs = clampedBitMs,
+                repeatLoop = repeatLoop,
+                interFramePauseMs = interFramePauseMs,
+                isCancelled = { cancelRequested.get() },
+                onStateChanged = { newState -> _state.value = newState }
+            )
+            onComplete?.invoke(result.completedSuccessfully, result.completedCycles)
         }, "Flamors-TX")
 
         workerThread = thread
@@ -221,18 +147,19 @@ class FlashlightTransmitter(context: Context) {
 
     /**
      * Hybrid sleep + busy-spin wait targeting an exact [System.nanoTime] deadline.
-     * Sleeps for coarse intervals (> 2 ms remaining) to conserve battery, then spins
+     * Sleeps for coarse intervals (> 2.5 ms remaining) to conserve battery, then spins
      * for the final ~1.5 ms for sub-millisecond edge precision.
      */
-    private fun waitUntilNanoTime(targetNs: Long) {
-        while (!cancelRequested.get()) {
+    private fun waitUntilNanoTime(targetNs: Long, isCancelled: () -> Boolean) {
+        while (!isCancelled()) {
             val remainingNs = targetNs - System.nanoTime()
             if (remainingNs <= 0L) return
             if (remainingNs > 2_500_000L) {
                 val sleepMs = (remainingNs - 1_800_000L) / 1_000_000L
                 if (sleepMs > 0L) {
                     try {
-                        Thread.sleep(sleepMs)
+                        // Wake up periodically on long pauses so Stop responds promptly
+                        Thread.sleep(sleepMs.coerceAtMost(25L))
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         return

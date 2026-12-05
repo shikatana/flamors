@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.flamors.protocol.OpticalSignalDecoder
+import com.flamors.rx.BrightSpotTracker
 import com.flamors.ui.theme.AmberSignal
 import com.flamors.ui.theme.BrightRedText
 import com.flamors.ui.theme.CrimsonGlow
@@ -159,10 +160,18 @@ fun RxScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            TargetingReticleOverlay(
+            AutoTrackOverlay(
                 roiFraction = rxState.roiFraction,
+                trackedCenterXNorm = rxState.trackedCenterXNorm,
+                trackedCenterYNorm = rxState.trackedCenterYNorm,
+                isSpotLocked = rxState.isSpotLocked,
+                spotVisible = rxState.spotVisible,
                 digitalState = rxState.digitalState,
                 decoderState = rxState.decoderState,
+                rxStatus = rxState.rxStatus,
+                sensorOrientation = rxState.cameraTelemetry.sensorOrientation,
+                streamWidth = rxState.cameraTelemetry.resolutionWidth,
+                streamHeight = rxState.cameraTelemetry.resolutionHeight,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -209,10 +218,21 @@ fun RxScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RxLiveStatusBadge(
-                        rxStatus = rxState.rxStatus,
-                        decoderState = rxState.decoderState
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        RxLiveStatusBadge(
+                            rxStatus = rxState.rxStatus,
+                            decoderState = rxState.decoderState
+                        )
+                        Text(
+                            text = if (rxState.isSpotLocked) "TRACK LOCK" else "SCAN FRAME",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (rxState.isSpotLocked) FontWeight.Bold else FontWeight.Normal,
+                            color = if (rxState.isSpotLocked) CrimsonGlow else DimRedText
+                        )
+                    }
                     Text(
                         text = "Y:${"%.1f".format(rxState.meanLuma)}  PK:${rxState.peakLuma}  Δ:${"%.1f".format(rxState.contrast)}",
                         style = MaterialTheme.typography.labelSmall,
@@ -299,7 +319,7 @@ fun RxScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Aim reticle at distant flashlight.\nAuto-baud locks on preamble · CRC-8 verified text appears here.",
+                            text = "Point camera at distant flashlight anywhere in view.\nAuto-track locks onto light · Auto-baud decodes CRC-8 text.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = DimRedText
                         )
@@ -625,59 +645,112 @@ private fun applyCenterCropTransform(
 }
 
 @Composable
-private fun TargetingReticleOverlay(
+private fun AutoTrackOverlay(
     roiFraction: Float,
+    trackedCenterXNorm: Float,
+    trackedCenterYNorm: Float,
+    isSpotLocked: Boolean,
+    spotVisible: Boolean,
     digitalState: Boolean,
     decoderState: OpticalSignalDecoder.State,
+    rxStatus: RxStatus,
+    sensorOrientation: Int,
+    streamWidth: Int,
+    streamHeight: Int,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
-        val cx = size.width / 2f
-        val cy = size.height / 2f
-        val roiSide = size.width * roiFraction.coerceIn(0.05f, 0.25f)
-        val half = roiSide / 2f
+        if (!isSpotLocked) {
+            // Subtle dashed full-frame scan boundary indicating any light in view will auto-lock
+            val inset = 14.dp.toPx()
+            val topInset = 32.dp.toPx()
+            val bottomInset = 36.dp.toPx()
+            val scanW = (size.width - inset * 2f).coerceAtLeast(0f)
+            val scanH = (size.height - topInset - bottomInset).coerceAtLeast(0f)
+            drawRect(
+                color = TacticalRed.copy(alpha = 0.35f),
+                topLeft = Offset(inset, topInset),
+                size = androidx.compose.ui.geometry.Size(scanW, scanH),
+                style = Stroke(
+                    width = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+                )
+            )
+            return@Canvas
+        }
 
-        val reticleColor = when {
+        val mapped = BrightSpotTracker.mapSensorNormToPreview(
+            normX = trackedCenterXNorm,
+            normY = trackedCenterYNorm,
+            sensorOrientation = sensorOrientation,
+            streamWidth = streamWidth,
+            streamHeight = streamHeight,
+            viewWidth = size.width,
+            viewHeight = size.height,
+            roiFraction = roiFraction
+        )
+
+        val roiSide = mapped.boxSize.coerceAtLeast(26.dp.toPx())
+        val half = roiSide / 2f
+        val cx = mapped.centerX.coerceIn(half, (size.width - half).coerceAtLeast(half))
+        val cy = mapped.centerY.coerceIn(half, (size.height - half).coerceAtLeast(half))
+
+        val boxColor = when {
+            rxStatus == RxStatus.DECODED -> DecodedAccent
             decoderState != OpticalSignalDecoder.State.SEARCHING_SYNC -> AmberSignal
-            digitalState -> CrimsonGlow
+            digitalState || spotVisible -> CrimsonGlow
             else -> TacticalRed
         }
 
-        // Crosshair guide lines outside the ROI
-        val gap = half + 10.dp.toPx()
-        val lineLen = min(size.width, size.height) * 0.22f
-        val guideStroke = 1.dp.toPx()
-
-        drawLine(reticleColor.copy(alpha = 0.55f), Offset(cx - gap - lineLen, cy), Offset(cx - gap, cy), guideStroke)
-        drawLine(reticleColor.copy(alpha = 0.55f), Offset(cx + gap, cy), Offset(cx + gap + lineLen, cy), guideStroke)
-        drawLine(reticleColor.copy(alpha = 0.55f), Offset(cx, cy - gap - lineLen), Offset(cx, cy - gap), guideStroke)
-        drawLine(reticleColor.copy(alpha = 0.55f), Offset(cx, cy + gap), Offset(cx, cy + gap + lineLen), guideStroke)
-
-        // Subtle fill when optical signal is HIGH
-        if (digitalState) {
+        // Subtle highlight fill when optical signal is HIGH
+        if (digitalState || spotVisible) {
             drawRect(
-                color = CrimsonGlow.copy(alpha = 0.14f),
+                color = boxColor.copy(alpha = 0.16f),
                 topLeft = Offset(cx - half, cy - half),
                 size = androidx.compose.ui.geometry.Size(roiSide, roiSide)
             )
         }
 
-        // Corner brackets framing the exact measured ROI box
-        val corner = (roiSide * 0.30f).coerceAtLeast(8.dp.toPx())
-        val bracketStroke = 2.dp.toPx()
+        // Full thin tracking box outline
+        drawRect(
+            color = boxColor.copy(alpha = 0.45f),
+            topLeft = Offset(cx - half, cy - half),
+            size = androidx.compose.ui.geometry.Size(roiSide, roiSide),
+            style = Stroke(width = 1.dp.toPx())
+        )
+
+        // Corner brackets framing the dynamically tracked light source
+        val corner = (roiSide * 0.32f).coerceAtLeast(8.dp.toPx())
+        val bracketStroke = 2.2.dp.toPx()
 
         // Top-left
-        drawLine(reticleColor, Offset(cx - half, cy - half), Offset(cx - half + corner, cy - half), bracketStroke)
-        drawLine(reticleColor, Offset(cx - half, cy - half), Offset(cx - half, cy - half + corner), bracketStroke)
+        drawLine(boxColor, Offset(cx - half, cy - half), Offset(cx - half + corner, cy - half), bracketStroke)
+        drawLine(boxColor, Offset(cx - half, cy - half), Offset(cx - half, cy - half + corner), bracketStroke)
         // Top-right
-        drawLine(reticleColor, Offset(cx + half, cy - half), Offset(cx + half - corner, cy - half), bracketStroke)
-        drawLine(reticleColor, Offset(cx + half, cy - half), Offset(cx + half, cy - half + corner), bracketStroke)
+        drawLine(boxColor, Offset(cx + half, cy - half), Offset(cx + half - corner, cy - half), bracketStroke)
+        drawLine(boxColor, Offset(cx + half, cy - half), Offset(cx + half, cy - half + corner), bracketStroke)
         // Bottom-left
-        drawLine(reticleColor, Offset(cx - half, cy + half), Offset(cx - half + corner, cy + half), bracketStroke)
-        drawLine(reticleColor, Offset(cx - half, cy + half), Offset(cx - half, cy + half - corner), bracketStroke)
+        drawLine(boxColor, Offset(cx - half, cy + half), Offset(cx - half + corner, cy + half), bracketStroke)
+        drawLine(boxColor, Offset(cx - half, cy + half), Offset(cx - half, cy + half - corner), bracketStroke)
         // Bottom-right
-        drawLine(reticleColor, Offset(cx + half, cy + half), Offset(cx + half - corner, cy + half), bracketStroke)
-        drawLine(reticleColor, Offset(cx + half, cy + half), Offset(cx + half, cy + half - corner), bracketStroke)
+        drawLine(boxColor, Offset(cx + half, cy + half), Offset(cx + half - corner, cy + half), bracketStroke)
+        drawLine(boxColor, Offset(cx + half, cy + half), Offset(cx + half, cy + half - corner), bracketStroke)
+
+        // Small outer crosshair ticks around the locked box
+        val tickGap = half + 3.dp.toPx()
+        val tickLen = 6.dp.toPx()
+        val tickStroke = 1.2.dp.toPx()
+        drawLine(boxColor.copy(alpha = 0.8f), Offset(cx - tickGap - tickLen, cy), Offset(cx - tickGap, cy), tickStroke)
+        drawLine(boxColor.copy(alpha = 0.8f), Offset(cx + tickGap, cy), Offset(cx + tickGap + tickLen, cy), tickStroke)
+        drawLine(boxColor.copy(alpha = 0.8f), Offset(cx, cy - tickGap - tickLen), Offset(cx, cy - tickGap), tickStroke)
+        drawLine(boxColor.copy(alpha = 0.8f), Offset(cx, cy + tickGap), Offset(cx, cy + tickGap + tickLen), tickStroke)
+
+        // Center lock dot
+        drawCircle(
+            color = boxColor,
+            radius = 2.dp.toPx(),
+            center = Offset(cx, cy)
+        )
     }
 }
 

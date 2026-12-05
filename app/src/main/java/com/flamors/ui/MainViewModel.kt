@@ -5,8 +5,8 @@ import android.graphics.SurfaceTexture
 import androidx.lifecycle.AndroidViewModel
 import com.flamors.protocol.OpticalSignalDecoder
 import com.flamors.protocol.PacketFramer
+import com.flamors.rx.BrightSpotTracker
 import com.flamors.rx.NightVisionCameraController
-import com.flamors.rx.RoiLumaExtractor
 import com.flamors.tx.FlashlightTransmitter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,13 +48,18 @@ data class SentMessage(
     val text: String,
     val bitDurationMs: Int,
     val byteLength: Int,
-    val timeLabel: String
+    val timeLabel: String,
+    val cycleCount: Int = 1
 )
 
 data class RxUiState(
     val cameraTelemetry: NightVisionCameraController.CameraTelemetry =
         NightVisionCameraController.CameraTelemetry(),
     val roiFraction: Float = 0.10f,
+    val trackedCenterXNorm: Float = 0.5f,
+    val trackedCenterYNorm: Float = 0.5f,
+    val isSpotLocked: Boolean = false,
+    val spotVisible: Boolean = false,
     val meanLuma: Float = 0f,
     val peakLuma: Int = 0,
     val threshold: Float = 0f,
@@ -91,6 +96,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _txMessageInput = MutableStateFlow("")
     val txMessageInput: StateFlow<String> = _txMessageInput.asStateFlow()
+
+    private val _repeatLoop = MutableStateFlow(false)
+    val repeatLoop: StateFlow<Boolean> = _repeatLoop.asStateFlow()
 
     private val _sentHistory = MutableStateFlow<List<SentMessage>>(emptyList())
     val sentHistory: StateFlow<List<SentMessage>> = _sentHistory.asStateFlow()
@@ -157,19 +165,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _bitDurationMs.value = clamped
     }
 
+    fun setRepeatLoop(enabled: Boolean) {
+        if (!txState.value.isTransmitting) {
+            _repeatLoop.value = enabled
+        }
+    }
+
     fun startTransmission() {
         val text = _txMessageInput.value
         if (text.isEmpty() || txState.value.isTransmitting) return
         val bitMs = _bitDurationMs.value
+        val loopEnabled = _repeatLoop.value
         val byteLen = text.toByteArray(Charsets.UTF_8).size
-        transmitter.transmit(message = text, bitDurationMs = bitMs) { success ->
-            if (success) {
+        transmitter.transmit(
+            message = text,
+            bitDurationMs = bitMs,
+            repeatLoop = loopEnabled
+        ) { success, completedCycles ->
+            if (success && completedCycles > 0) {
                 val entry = SentMessage(
                     id = nextMsgId.getAndIncrement(),
                     text = text,
                     bitDurationMs = bitMs,
                     byteLength = byteLen,
-                    timeLabel = currentTimeLabel()
+                    timeLabel = currentTimeLabel(),
+                    cycleCount = completedCycles
                 )
                 _sentHistory.update { listOf(entry) + it.take(19) }
             }
@@ -193,6 +213,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 errorMessage = null,
                 waveform = emptyList(),
+                trackedCenterXNorm = 0.5f,
+                trackedCenterYNorm = 0.5f,
+                isSpotLocked = false,
+                spotVisible = false,
                 decoderState = OpticalSignalDecoder.State.SEARCHING_SYNC,
                 rxStatus = RxStatus.IDLE,
                 frameProgress = 0f,
@@ -219,6 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetDecoder() {
+        cameraController.resetTracker()
         synchronized(decoderLock) {
             decoder.reset()
             waveformBuffer.clear()
@@ -228,6 +253,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _rxState.update {
             it.copy(
+                trackedCenterXNorm = 0.5f,
+                trackedCenterYNorm = 0.5f,
+                isSpotLocked = false,
+                spotVisible = false,
                 decoderState = OpticalSignalDecoder.State.SEARCHING_SYNC,
                 rxStatus = RxStatus.IDLE,
                 frameProgress = 0f,
@@ -246,7 +275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleCameraLumaSample(
         timestampNs: Long,
-        measurement: RoiLumaExtractor.RoiMeasurement,
+        measurement: BrightSpotTracker.TrackedRoiMeasurement,
         actualFps: Float
     ) {
         val result: OpticalSignalDecoder.ProcessResult
@@ -347,6 +376,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 current.copy(
                     cameraTelemetry = current.cameraTelemetry.copy(actualFps = actualFps),
+                    trackedCenterXNorm = measurement.centerXNorm,
+                    trackedCenterYNorm = measurement.centerYNorm,
+                    isSpotLocked = measurement.isLocked,
+                    spotVisible = measurement.spotVisible,
                     meanLuma = measurement.meanLuma,
                     peakLuma = measurement.peakLuma,
                     threshold = result.sample.threshold,

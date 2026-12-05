@@ -45,6 +45,7 @@ fun FlamorsApp(viewModel: MainViewModel = viewModel()) {
     val activeMode by viewModel.activeMode.collectAsState()
     val bitDurationMs by viewModel.bitDurationMs.collectAsState()
     val txMessageInput by viewModel.txMessageInput.collectAsState()
+    val repeatLoop by viewModel.repeatLoop.collectAsState()
     val txState by viewModel.txState.collectAsState()
     val sentHistory by viewModel.sentHistory.collectAsState()
     val rxState by viewModel.rxState.collectAsState()
@@ -122,10 +123,12 @@ fun FlamorsApp(viewModel: MainViewModel = viewModel()) {
             AppMode.TX -> TxScreen(
                 messageInput = txMessageInput,
                 bitDurationMs = bitDurationMs,
+                repeatLoop = repeatLoop,
                 txState = txState,
                 sentHistory = sentHistory,
                 onMessageChange = viewModel::updateTxMessage,
                 onBitDurationChange = viewModel::updateBitDurationMs,
+                onRepeatLoopChange = viewModel::setRepeatLoop,
                 onTransmit = viewModel::startTransmission,
                 onAbort = viewModel::abortTransmission,
                 modifier = Modifier

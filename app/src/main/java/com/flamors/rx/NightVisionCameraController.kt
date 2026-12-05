@@ -24,11 +24,12 @@ import kotlin.math.abs
  *  - Disables Auto-Exposure (`CONTROL_AE_MODE_OFF`) and locks ISO (`SENSOR_SENSITIVITY`)
  *    and exposure time (`SENSOR_EXPOSURE_TIME`) to their minimum supported values so the
  *    night background stays pitch black and only the distant flashlight stands out.
- *  - Extracts average Y-channel luminance strictly inside the targeting reticle ROI.
+ *  - Scans the full frame to detect and dynamically track the brightest active light source
+ *    (re-centering each frame to compensate for hand shake and holding across dark bits).
  */
 class NightVisionCameraController(
     context: Context,
-    private val onLumaSample: (timestampNs: Long, measurement: RoiLumaExtractor.RoiMeasurement, actualFps: Float) -> Unit,
+    private val onLumaSample: (timestampNs: Long, measurement: BrightSpotTracker.TrackedRoiMeasurement, actualFps: Float) -> Unit,
     private val onTelemetryChanged: (CameraTelemetry) -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -78,6 +79,12 @@ class NightVisionCameraController(
     @Volatile
     private var isStopped: Boolean = true
 
+    @Volatile
+    private var resetTrackerRequested: Boolean = false
+
+    // Accessed only on the camera handler thread
+    private val brightSpotTracker = BrightSpotTracker()
+
     // FPS meter state (accessed only on camera handler thread)
     private var fpsWindowStartNs: Long = 0L
     private var fpsFrameCount: Int = 0
@@ -87,6 +94,7 @@ class NightVisionCameraController(
     fun start(surfaceTexture: SurfaceTexture) {
         stop()
         isStopped = false
+        resetTrackerRequested = true
         activeSurfaceTexture = surfaceTexture
 
         val thread = HandlerThread("FlamorsCamera2").apply { start() }
@@ -147,12 +155,18 @@ class NightVisionCameraController(
                     val timestampNs = image.timestamp
                     updateMeasuredFps(timestampNs)
 
-                    val measurement = RoiLumaExtractor.measureCenterRoi(
+                    if (resetTrackerRequested) {
+                        brightSpotTracker.reset()
+                        resetTrackerRequested = false
+                    }
+
+                    val measurement = brightSpotTracker.trackAndMeasure(
                         yBuffer = yPlane.buffer,
                         imageWidth = image.width,
                         imageHeight = image.height,
                         rowStride = yPlane.rowStride,
                         pixelStride = yPlane.pixelStride,
+                        timestampNs = timestampNs,
                         roiFraction = roiFraction
                     )
                     onLumaSample(timestampNs, measurement, currentMeasuredFps)
@@ -211,6 +225,10 @@ class NightVisionCameraController(
                 applyRepeatingNightLockRequest()
             }
         }
+    }
+
+    fun resetTracker() {
+        resetTrackerRequested = true
     }
 
     fun stop() {
